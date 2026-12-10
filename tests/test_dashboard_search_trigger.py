@@ -165,6 +165,8 @@ class TestDashboardSearchTrigger(unittest.TestCase):
             "email": "test99@example.com",
             "resume_text": "Junior Python developer experienced in Django, Flask, PostgreSQL.",
             "resumes": [],
+            "subscription_status": "trial",
+            "subscription_expires_at": (job_search_agent.datetime.now(job_search_agent.timezone.utc) + job_search_agent.timedelta(days=7)).isoformat(),
         }
 
         # Dry run search with mock pre-fetched jobs
