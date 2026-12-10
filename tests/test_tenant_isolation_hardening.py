@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import db
+import job_search_agent
+from dashboard.app import _resume_storage_dir
 
 
 class TestTenantIsolationHardening(unittest.TestCase):
@@ -54,6 +56,34 @@ class TestTenantIsolationHardening(unittest.TestCase):
         with patch("db.load_users", return_value=users), patch("db.save_user"):
             subscribers = db.get_all_subscribers()
         self.assertEqual([u["email"] for u in subscribers], ["valid@example.com"])
+
+
+    def test_resume_storage_directories_are_distinct_and_not_user_controlled(self):
+        user_a = _resume_storage_dir("../../other-user")
+        user_b = _resume_storage_dir("other-user")
+        self.assertNotEqual(user_a, user_b)
+        self.assertEqual(user_a.parent, user_b.parent)
+        self.assertNotIn("..", str(user_a))
+        self.assertNotIn("other-user", str(user_a))
+
+    def test_subscription_helper_never_uses_another_account_entitlement(self):
+        now = datetime.now(timezone.utc)
+        entitled = {
+            "user_id": "user-a", "email": "a@example.com",
+            "subscription_status": "active",
+            "subscription_expires_at": (now + timedelta(days=5)).isoformat(),
+        }
+        expired = {
+            "user_id": "user-b", "email": "b@example.com",
+            "subscription_status": "expired",
+            "subscription_expires_at": (now - timedelta(days=1)).isoformat(),
+        }
+        with patch("job_search_agent.db.load_users", return_value={
+            "a@example.com": entitled, "b@example.com": expired,
+        }), patch("job_search_agent.SUBSCRIPTION_REQUIRED", True):
+            self.assertTrue(job_search_agent.check_subscription("user-a"))
+            self.assertFalse(job_search_agent.check_subscription("user-b"))
+            self.assertFalse(job_search_agent.check_subscription())
 
     def test_free_notification_signup_is_not_treated_as_paid_expiring_plan(self):
         users = {
