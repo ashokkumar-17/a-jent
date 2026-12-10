@@ -175,11 +175,22 @@ if IS_PRODUCTION:
     if not app.config["RATELIMIT_ENABLED"]:
         raise RuntimeError("Rate limiting must be enabled in production.")
 
-if RATELIMIT_STORAGE_URI.startswith("memory://") and IS_PRODUCTION:
-    raise RuntimeError(
-        "A shared rate-limit backend is required in production. "
-        "Configure RATELIMIT_STORAGE_URI with Redis before starting the application."
+if IS_PRODUCTION:
+    if not RATELIMIT_STORAGE_URI.startswith(("redis://", "rediss://")):
+        raise RuntimeError("RATELIMIT_STORAGE_URI must point to Redis in production.")
+    try:
+        import redis
+        redis.Redis.from_url(RATELIMIT_STORAGE_URI, socket_connect_timeout=3).ping()
+    except Exception as exc:
+        raise RuntimeError("The production Redis rate-limit backend is unreachable.") from exc
+
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
     )
+    if not credentials_configured:
+        raise RuntimeError("Cashfree sandbox/live credentials must be configured in production.")
 
 limiter = Limiter(
     key_func=get_remote_address,
