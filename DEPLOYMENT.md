@@ -26,7 +26,7 @@ provider's secret manager.
 Install `requirements.txt` and run the included Procfile command, or:
 
 ```sh
-gunicorn --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 120 wsgi:app
+gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 120 wsgi:app
 ```
 
 The current manual-search in-flight guard is process-local and searches run in
