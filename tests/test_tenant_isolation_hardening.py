@@ -115,6 +115,22 @@ class TestTenantIsolationHardening(unittest.TestCase):
         self.assertEqual([u["email"] for u in subscribers], ["valid@example.com"])
 
 
+    def test_global_logs_are_admin_only_in_production(self):
+        from dashboard.app import app
+        client = app.test_client()
+        user = {"email": "regular@example.com"}
+        with patch("dashboard.app.IS_PRODUCTION", True), \
+             patch("dashboard.app.ADMIN_EMAILS", set()), \
+             patch("dashboard.app.get_current_user", return_value=user):
+            response = client.get("/api/log")
+        self.assertEqual(response.status_code, 403)
+
+        with patch("dashboard.app.IS_PRODUCTION", True), \
+             patch("dashboard.app.ADMIN_EMAILS", {"admin@example.com"}), \
+             patch("dashboard.app.get_current_user", return_value={"email": "admin@example.com"}):
+            response = client.get("/api/log")
+        self.assertEqual(response.status_code, 200)
+
     def test_resume_storage_directories_are_distinct_and_not_user_controlled(self):
         user_a = _resume_storage_dir("../../other-user")
         user_b = _resume_storage_dir("other-user")
