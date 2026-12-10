@@ -31,3 +31,53 @@ jobs:
           SUBSCRIPTION_REQUIRED: "false"
           ALLOW_SIMULATED_PAYMENTS: "false"
         run: python -m unittest discover -s tests -v
+      - name: Smoke-test live dashboard server
+        env:
+          SUBSCRIPTION_REQUIRED: "false"
+          ALLOW_SIMULATED_PAYMENTS: "false"
+          DASHBOARD_PORT: "8765"
+        run: |
+          python - <<'PY'
+          import os
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          server = subprocess.Popen(
+              [sys.executable, "dashboard/app.py"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              env=os.environ.copy(),
+          )
+          try:
+              base = "http://127.0.0.1:8765"
+              for attempt in range(30):
+                  if server.poll() is not None:
+                      output = server.stdout.read()
+                      raise RuntimeError(f"Dashboard exited during startup:\\n{output}")
+                  try:
+                      with urllib.request.urlopen(base + "/api/health", timeout=2) as response:
+                          assert response.status == 200
+                          assert b'"status":"ok"' in response.read()
+                      break
+                  except (urllib.error.URLError, TimeoutError):
+                      time.sleep(1)
+              else:
+                  raise RuntimeError("Dashboard health endpoint did not become ready")
+
+              with urllib.request.urlopen(base + "/", timeout=5) as response:
+                  html = response.read().decode("utf-8")
+                  assert response.status == 200
+                  assert "A-Jent" in html
+              print("Dashboard smoke test passed: /api/health and / returned HTTP 200")
+          finally:
+              server.terminate()
+              try:
+                  server.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  server.kill()
+                  server.wait(timeout=5)
+          PY
