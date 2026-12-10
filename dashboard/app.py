@@ -39,6 +39,11 @@ DASHBOARD_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
 
 ALLOWED_RESUME_EXTS = {".pdf", ".docx"}
 MAX_RESUME_UPLOAD_BYTES = 5 * 1024 * 1024
+ADMIN_EMAILS = {
+    value.strip().lower()
+    for value in os.environ.get("ADMIN_EMAILS", "").split(",")
+    if value.strip()
+}
 
 # ── Cashfree / Subscription config ───────────────────────────────────────────
 def _load_yaml_cfg() -> dict:
@@ -534,9 +539,16 @@ def api_stats():
     })
 
 
+def _can_view_global_logs(user: dict) -> bool:
+    """Global process logs can expose other tenants' activity; production is admin-only."""
+    return not IS_PRODUCTION or bool(user and user.get("email", "").strip().lower() in ADMIN_EMAILS)
+
+
 @app.route("/api/log")
 @require_auth
 def api_log():
+    if not _can_view_global_logs(get_current_user()):
+        return jsonify({"error": "Administrator access required."}), 403
     n = int(request.args.get("n", 150))
     return jsonify({"lines": tail_log(n)})
 
@@ -545,6 +557,9 @@ def api_log():
 @require_auth
 def api_log_stream():
     """Server-Sent Events stream for live log tailing."""
+    if not _can_view_global_logs(get_current_user()):
+        return jsonify({"error": "Administrator access required."}), 403
+
     def generate():
         last_size = 0
         last_line_count = 0
