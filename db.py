@@ -1,5 +1,5 @@
 
-import os, json, logging
+import os, json, logging, hashlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -18,11 +18,21 @@ _client = None
 _db = None
 _connected = False
 
+def _is_production() -> bool:
+    return (
+        os.environ.get("FLASK_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or str(os.environ.get("PRODUCTION", "false")).lower() == "true"
+    )
+
+
 def init_db(uri: str = None) -> bool:
     global _client, _db, _connected
     target_uri = uri or os.environ.get('MONGODB_URI') or MONGODB_URI
     if not target_uri or target_uri.strip() == '':
         _connected = False
+        if _is_production():
+            raise RuntimeError("MONGODB_URI is required in production.")
         return False
     try:
         import pymongo
@@ -34,14 +44,61 @@ def init_db(uri: str = None) -> bool:
         _setup_indexes()
         return True
     except Exception as e:
-        log.info(f'[DB] MongoDB not connected ({e}). Using JSON file fallback.')
         _client = None
         _db = None
         _connected = False
+        if _is_production():
+            raise RuntimeError("MongoDB is required in production; refusing unsafe JSON fallback.") from e
+        log.info(f'[DB] MongoDB not connected ({type(e).__name__}). Using development JSON fallback.')
         return False
 
 def is_mongodb_connected() -> bool:
     return _connected and _db is not None
+
+
+def _user_scoped_json_path(base_path: Path, user_id: str = None) -> Path:
+    """Return an isolated JSON file for each non-default user in development mode."""
+    uid = str(user_id or DEFAULT_USER_ID)
+    if uid == DEFAULT_USER_ID:
+        return base_path
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:20]
+    return base_path.with_name(f"{base_path.stem}.{digest}{base_path.suffix}")
+
+
+def _fail_closed_on_db_error(operation: str, error: Exception) -> None:
+    """Never switch a live production service to local JSON after a MongoDB error."""
+    if _is_production():
+        raise RuntimeError(f"MongoDB {operation} failed; refusing local JSON fallback.") from error
+
+
+def claim_payment_order(order_id: str, email: str, payment_id: str, amount: float, plan: str) -> bool:
+    """Atomically claim a Cashfree order ID in MongoDB; False means it was already processed."""
+    if not order_id:
+        return False
+    if not is_mongodb_connected():
+        if _is_production():
+            raise RuntimeError("MongoDB is unavailable; cannot deduplicate payment orders.")
+        return True
+    try:
+        _db.payment_orders.insert_one({
+            "order_id": order_id,
+            "email": (email or "").strip().lower(),
+            "payment_id": payment_id or "",
+            "amount": amount,
+            "plan": plan,
+            "claimed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return True
+    except Exception as e:
+        try:
+            from pymongo.errors import DuplicateKeyError
+            if isinstance(e, DuplicateKeyError):
+                return False
+        except ImportError:
+            pass
+        _fail_closed_on_db_error("payment order claim", e)
+        raise
+
 
 def _setup_indexes():
     if not _connected or _db is None:
@@ -50,15 +107,19 @@ def _setup_indexes():
         _db.jobs.create_index('id', unique=True)
         _db.seen_jobs.create_index([('user_id', 1), ('job_id', 1)], unique=True)
         _db.applied_jobs.create_index([('user_id', 1), ('job_id', 1)], unique=True)
-        _db.cycle_stats.create_index('timestamp')
+        _db.cycle_stats.create_index([('user_id', 1), ('timestamp', 1)])
         _db.user_profiles.create_index('user_id', unique=True)
         _db.users.create_index('user_id', unique=True, sparse=True)
+        _db.payment_orders.create_index('order_id', unique=True)
     except Exception as e:
-        log.warning(f'[DB] Error creating index: {e}')
+        _fail_closed_on_db_error("index setup", e)
+        log.warning(f'[DB] Error creating index: {type(e).__name__}')
 
 init_db()
 
 def load_seen(user_id: str = None) -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production seen-job read.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -77,10 +138,14 @@ def load_seen(user_id: str = None) -> dict:
                     }
             return seen_dict
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_seen failed: {e}')
-    if SEEN_JOBS_FILE.exists():
+            _fail_closed_on_db_error("load_seen", e)
+            log.warning(f'[DB] MongoDB load_seen failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local seen-job files in production.")
+    scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(SEEN_JOBS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, list):
                 return {jid: {'score': 0, 'found_at': ''} for jid in data}
@@ -90,6 +155,8 @@ def load_seen(user_id: str = None) -> dict:
     return {}
 
 def save_seen(seen_dict: dict, user_id: str = None):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production seen-job write.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -120,15 +187,21 @@ def save_seen(seen_dict: dict, user_id: str = None):
                 ops.append(pymongo.UpdateOne({'user_id': uid, 'job_id': jid}, {'$set': doc}, upsert=True))
             if ops:
                 _db.seen_jobs.bulk_write(ops)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_seen error: {e}')
+            _fail_closed_on_db_error("save_seen", e)
+            log.warning(f'[DB] MongoDB save_seen error: {type(e).__name__}')
     try:
-        with open(SEEN_JOBS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(seen_dict, f, indent=2)
     except Exception as e:
         log.warning(f'[DB] Save seen_jobs.json error: {e}')
 
 def load_applied(user_id: str = None) -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production application read.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -153,16 +226,22 @@ def load_applied(user_id: str = None) -> dict:
                     }
             return applied
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_applied failed: {e}')
-    if APPLIED_JOBS_FILE.exists():
+            _fail_closed_on_db_error("load_applied", e)
+            log.warning(f'[DB] MongoDB load_applied failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local applied-job files in production.")
+    scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(APPLIED_JOBS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return {}
     return {}
 
 def save_applied(data: dict, user_id: str = None):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production application write.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -189,10 +268,14 @@ def save_applied(data: dict, user_id: str = None):
                 ops.append(pymongo.UpdateOne({'user_id': uid, 'job_id': jid}, {'$set': doc}, upsert=True))
             if ops:
                 _db.applied_jobs.bulk_write(ops)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_applied error: {e}')
+            _fail_closed_on_db_error("save_applied", e)
+            log.warning(f'[DB] MongoDB save_applied error: {type(e).__name__}')
     try:
-        with open(APPLIED_JOBS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
     except Exception as e:
         log.warning(f'[DB] Save applied_jobs.json error: {e}')
@@ -253,40 +336,57 @@ def record_application(job: dict, status: str = 'submitted', note: str = '',
 def stage_label(status: str) -> str:
     return {'skipped': 'skipped', 'failed': 'error'}.get(status, status)
 
-def load_cycle_stats() -> list:
+def load_cycle_stats(user_id: str = None) -> list:
+    uid = user_id or DEFAULT_USER_ID
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production cycle-stat read.")
     if is_mongodb_connected():
         try:
             stats = []
-            for doc in _db.cycle_stats.find({}, {'_id': 0}).sort('timestamp', 1):
+            for doc in _db.cycle_stats.find({'user_id': uid}, {'_id': 0}).sort('timestamp', 1):
                 stats.append(doc)
-            if stats:
+            if _is_production() or stats:
                 return stats
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_cycle_stats failed: {e}')
-    if CYCLE_STATS_FILE.exists():
+            _fail_closed_on_db_error("load_cycle_stats", e)
+            log.warning(f'[DB] MongoDB load_cycle_stats failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local cycle-stat files in production.")
+    scoped_file = _user_scoped_json_path(CYCLE_STATS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(CYCLE_STATS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return []
     return []
 
-def save_cycle_stats(stats: list):
+def save_cycle_stats(stats: list, user_id: str = None):
+    uid = user_id or DEFAULT_USER_ID
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production cycle-stat write.")
     if is_mongodb_connected():
         try:
             if stats:
                 latest = stats[-1]
-                _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'': latest}, upsert=True)
+                document = {**latest, 'user_id': uid}
+                _db.cycle_stats.update_one({'user_id': uid, 'timestamp': latest.get('timestamp')}, {'$set': document}, upsert=True)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_cycle_stats error: {e}')
+            _fail_closed_on_db_error("save_cycle_stats", e)
+            log.warning(f'[DB] MongoDB save_cycle_stats error: {type(e).__name__}')
     LOG_DIR.mkdir(exist_ok=True)
     try:
-        with open(CYCLE_STATS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(CYCLE_STATS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(stats[-200:], f, indent=2)
     except Exception as e:
         log.warning(f'[DB] Save cycle_stats.json error: {e}')
 
 def save_raw_jobs(jobs_list: list):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production job write.")
     if not is_mongodb_connected() or not jobs_list:
         return
     try:
@@ -307,13 +407,16 @@ def save_raw_jobs(jobs_list: list):
                 'posted_at': j.get('posted_at', ''),
                 'last_scraped_at': now_iso,
             }
-            ops.append(pymongo.UpdateOne({'id': j['id']}, {'': doc}, upsert=True))
+            ops.append(pymongo.UpdateOne({'id': j['id']}, {'$set': doc}, upsert=True))
         if ops:
             _db.jobs.bulk_write(ops)
     except Exception as e:
-        log.warning(f'[DB] MongoDB save_raw_jobs error: {e}')
+        _fail_closed_on_db_error("save_raw_jobs", e)
+        log.warning(f'[DB] MongoDB save_raw_jobs error: {type(e).__name__}')
 
 def get_user_profile(user_id: str = None) -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production profile read.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -321,10 +424,13 @@ def get_user_profile(user_id: str = None) -> dict:
             if doc:
                 return doc
         except Exception as e:
-            log.warning(f'[DB] MongoDB get_user_profile failed: {e}')
+            _fail_closed_on_db_error("get_user_profile", e)
+            log.warning(f'[DB] MongoDB get_user_profile failed: {type(e).__name__}')
     return {'user_id': uid}
 
 def save_user_profile(profile_data: dict, user_id: str = None):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production profile write.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -332,7 +438,8 @@ def save_user_profile(profile_data: dict, user_id: str = None):
             profile_data['updated_at'] = datetime.now(timezone.utc).isoformat()
             _db.user_profiles.update_one({'user_id': uid}, {'$set': profile_data}, upsert=True)
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_user_profile error: {e}')
+            _fail_closed_on_db_error("save_user_profile", e)
+            log.warning(f'[DB] MongoDB save_user_profile error: {type(e).__name__}')
 
 # ── Multi-Tenant SaaS User Authentication & Subscriber Helpers ───────────────
 
@@ -409,6 +516,8 @@ def _hash_password(password: str, salt: str = None) -> tuple:
     return hashed, salt
 
 def load_users() -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production user read.")
     if is_mongodb_connected():
         try:
             users = {}
@@ -416,7 +525,10 @@ def load_users() -> dict:
                 users[doc['email']] = doc
             return users
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_users failed: {e}')
+            _fail_closed_on_db_error("load_users", e)
+            log.warning(f'[DB] MongoDB load_users failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local user files in production.")
     if USERS_FILE.exists():
         try:
             with open(USERS_FILE, 'r', encoding='utf-8') as f:
@@ -426,6 +538,8 @@ def load_users() -> dict:
     return {}
 
 def save_user(user_doc: dict):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production user write.")
     email = user_doc.get('email')
     if not email:
         return
@@ -435,8 +549,11 @@ def save_user(user_doc: dict):
             if 'salt' not in user_doc:
                 update_spec['$unset'] = {'salt': ''}
             _db.users.update_one({'email': email}, update_spec, upsert=True)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_user error: {e}')
+            _fail_closed_on_db_error("save_user", e)
+            log.warning(f'[DB] MongoDB save_user error: {type(e).__name__}')
     users = load_users()
     users[email] = user_doc
     try:
@@ -527,32 +644,33 @@ def authenticate_user(email: str, password: str) -> dict | None:
     return user
 
 def get_all_subscribers() -> list:
-    """Return all users with active subscriptions or active trial profiles."""
+    """Return only individually entitled users with a valid, unexpired entitlement."""
     users = load_users()
     active_users = []
     now = datetime.now(timezone.utc)
-    for email, u in users.items():
-        status = u.get('subscription_status')
-        expires_at_str = u.get('subscription_expires_at')
-        if expires_at_str:
-            try:
-                exp = datetime.fromisoformat(expires_at_str)
-                if now > exp:
-                    u['subscription_status'] = 'expired'
-                    save_user(u)
-                    status = 'expired'
-            except Exception:
-                pass
+    for email, user in users.items():
+        status = user.get('subscription_status')
+        expires_at_str = user.get('subscription_expires_at')
+        # Missing or malformed expiry must never grant access.
+        if not expires_at_str:
+            # The explicitly free notification-only signup is not a paid search entitlement.
+            if status == 'active' and user.get('plan') == 'notify':
+                active_users.append(user)
+            continue
+        try:
+            expires_at = datetime.fromisoformat(expires_at_str)
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            log.warning("[Subscription] Ignoring user with invalid expiry: %s", email)
+            continue
+        if expires_at <= now:
+            if status in ('active', 'trial', 'dev'):
+                user['subscription_status'] = 'expired'
+                save_user(user)
+            continue
         if status in ('active', 'trial', 'dev'):
-            active_users.append(u)
-    if not active_users:
-        # Fallback to default user if no users registered yet
-        return [{
-            'user_id': DEFAULT_USER_ID,
-            'email': 'default@a-jent.ai',
-            'name': 'Default User',
-            'subscription_status': 'active',
-            'plan': 'default'
-        }]
+            active_users.append(user)
+    # Never manufacture a default subscriber: no valid accounts means no work.
     return active_users
 

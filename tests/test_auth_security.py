@@ -259,9 +259,9 @@ class TestAuthSecurity(unittest.TestCase):
             data=json.dumps({"data": {}}),
             headers={"Content-Type": "application/json"},
         )
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.status_code, 401)
         data = json.loads(res.data.decode("utf-8"))
-        self.assertEqual(data.get("status"), "ok")
+        self.assertEqual(data.get("message"), "Invalid webhook signature")
 
     # ── 5. User Data Isolation ───────────────────────────────────────────────
 

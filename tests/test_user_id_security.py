@@ -63,7 +63,7 @@ class TestUserIdSecurity(unittest.TestCase):
     def test_newly_registered_users_receive_random_format_id(self):
         """Newly created users receive an ID matching 'usr_<24 hex chars>' (96 bits entropy)."""
         email = "random_id_test@example.com"
-        user = db.create_user(email, "Password123", name="Random User")
+        user = db.create_user(email, "Password123!", name="Random User")
         self.assertIsNotNone(user)
         uid = user.get("user_id", "")
 
@@ -82,8 +82,8 @@ class TestUserIdSecurity(unittest.TestCase):
 
     def test_two_new_users_receive_different_ids(self):
         """Two distinct newly created users must receive completely different IDs."""
-        user_a = db.create_user("user_a@example.com", "Password123", name="User A")
-        user_b = db.create_user("user_b@example.com", "Password123", name="User B")
+        user_a = db.create_user("user_a@example.com", "Password123!", name="User A")
+        user_b = db.create_user("user_b@example.com", "Password123!", name="User B")
 
         self.assertIsNotNone(user_a)
         self.assertIsNotNone(user_b)
@@ -96,7 +96,7 @@ class TestUserIdSecurity(unittest.TestCase):
         email = "predictable_test@example.com"
         old_predictable_md5 = f"usr_{hashlib.md5(email.encode()).hexdigest()[:12]}"
 
-        user = db.create_user(email, "Password123", name="Predictable Test")
+        user = db.create_user(email, "Password123!", name="Predictable Test")
         actual_uid = user["user_id"]
 
         # Must NOT equal the old MD5-derived ID
@@ -118,7 +118,7 @@ class TestUserIdSecurity(unittest.TestCase):
             "user_id": original_uid,
             "email": email,
             "name": "Retained User",
-            "password_hash": db.hash_password("Password123"),
+            "password_hash": db.hash_password("Password123!"),
             "subscription_status": "trial",
         }
         db.save_user(existing_doc)
@@ -128,12 +128,12 @@ class TestUserIdSecurity(unittest.TestCase):
         self.assertEqual(users[email]["user_id"], original_uid)
 
         # Authenticating must preserve the exact existing ID
-        auth_user = db.authenticate_user(email, "Password123")
+        auth_user = db.authenticate_user(email, "Password123!")
         self.assertIsNotNone(auth_user)
         self.assertEqual(auth_user["user_id"], original_uid)
 
         # Calling create_user on existing email returns None and does not overwrite
-        dup = db.create_user(email, "Password123")
+        dup = db.create_user(email, "Password123!")
         self.assertIsNone(dup)
         self.assertEqual(db.load_users()[email]["user_id"], original_uid)
 
@@ -148,7 +148,7 @@ class TestUserIdSecurity(unittest.TestCase):
             "user_id": uid,
             "email": email,
             "name": "Data Linked",
-            "password_hash": db.hash_password("Password123"),
+            "password_hash": db.hash_password("Password123!"),
         }
         db.save_user(user_doc)
 
@@ -194,7 +194,7 @@ class TestUserIdSecurity(unittest.TestCase):
         """JSON fallback storage generates and saves random user ID properly."""
         with patch("db.is_mongodb_connected", return_value=False):
             email = "json_id_test@example.com"
-            user = db.create_user(email, "Password123", name="JSON ID User")
+            user = db.create_user(email, "Password123!", name="JSON ID User")
             self.assertIsNotNone(user)
             self.assertTrue(user["user_id"].startswith("usr_"))
             self.assertEqual(len(user["user_id"]), 28)

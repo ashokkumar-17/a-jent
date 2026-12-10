@@ -12,9 +12,13 @@ Verifies:
 8. Authenticated session user identity is strictly enforced (cannot spoof email).
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -35,6 +39,10 @@ class TestPaymentHardening(unittest.TestCase):
         app.config["WTF_CSRF_ENABLED"] = True
 
     def setUp(self):
+        self.simulation_patcher = patch("dashboard.app.SIMULATED_PAYMENTS_ENABLED", True)
+        self.simulation_patcher.start()
+        self.production_patcher = patch("dashboard.app.IS_PRODUCTION", False)
+        self.production_patcher.start()
         limiter.reset()
         self.client = app.test_client()
         # Backup subscriptions file if present
@@ -46,6 +54,8 @@ class TestPaymentHardening(unittest.TestCase):
                 pass
 
     def tearDown(self):
+        self.simulation_patcher.stop()
+        self.production_patcher.stop()
         limiter.reset()
         if self._backup_subs is not None:
             try:
@@ -153,6 +163,71 @@ class TestPaymentHardening(unittest.TestCase):
         self.assertEqual(users[email]["subscription_status"], "active")
         self.assertEqual(users[email]["plan"], "monthly")
 
+    def test_simulated_payments_are_disabled_in_production(self):
+        """Explicit simulation requests cannot activate a subscription in production."""
+        email = "production_sim_block@example.com"
+        self._register_and_login(self.client, email)
+        token = self._get_csrf_token(self.client)
+        with patch("dashboard.app.IS_PRODUCTION", True):
+            response = self.client.post(
+                "/api/create-order",
+                data=json.dumps({"plan": "monthly", "simulate": True}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(response.status_code, 403)
+        self.assertNotEqual(db.load_users()[email].get("subscription_status"), "active")
+
+    def test_verify_payment_rejects_paid_order_with_wrong_amount(self):
+        """A Cashfree PAID response with an unexpected amount must not activate a plan."""
+        email = "verify_wrong_amount@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        token = self._get_csrf_token(self.client)
+        response = MagicMock()
+        response.json.return_value = {
+            "order_status": "PAID",
+            "order_amount": 1,
+            "order_currency": "INR",
+            "customer_details": {"customer_email": email, "customer_id": f"a_jent_{user_id}"},
+        }
+        response.raise_for_status.return_value = None
+        order_id = f"a_jent_{user_id}_paidwrong"
+        with patch("dashboard.app.CASHFREE_APP_ID", "sandbox-app-id"), patch("dashboard.app.CASHFREE_SECRET", "sandbox-secret"), patch("dashboard.app._requests.get", return_value=response):
+            result = self.client.post(
+                "/api/verify-payment",
+                data=json.dumps({"order_id": order_id}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(db.load_users()[email]["subscription_status"], "trial")
+    def test_simulation_disabled_when_cashfree_live_environment_selected(self):
+        """Simulation stays disabled if the Cashfree environment is production/live."""
+        email = "live_env_sim_block@example.com"
+        self._register_and_login(self.client, email)
+        token = self._get_csrf_token(self.client)
+        with patch("dashboard.app.CASHFREE_ENV", "prod"):
+            response = self.client.post(
+                "/api/create-order",
+                data=json.dumps({"plan": "monthly", "simulate": True}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(response.status_code, 403)
+        self.assertNotEqual(db.load_users()[email].get("subscription_status"), "active")
+    def test_missing_gateway_credentials_fail_closed(self):
+        """Missing gateway credentials do not grant free subscriptions by default."""
+        email = "missing_gateway@example.com"
+        self._register_and_login(self.client, email)
+        token = self._get_csrf_token(self.client)
+        with patch("dashboard.app.SIMULATED_PAYMENTS_ENABLED", False), \
+             patch("dashboard.app.CASHFREE_APP_ID", ""), \
+             patch("dashboard.app.CASHFREE_SECRET", ""):
+            response = self.client.post(
+                "/api/create-order",
+                data=json.dumps({"plan": "monthly"}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(db.load_users()[email].get("subscription_status"), "trial")
     def test_invalid_plan_is_rejected_safely(self):
         """Requesting an invalid plan returns HTTP 400 and preserves existing subscription."""
         email = "invalid_plan_user@example.com"
@@ -205,9 +280,105 @@ class TestPaymentHardening(unittest.TestCase):
             data=json.dumps({"data": {}}),
             headers={"Content-Type": "application/json"},
         )
-        self.assertEqual(res_webhook.status_code, 200)
-        self.assertEqual(json.loads(res_webhook.data.decode("utf-8")).get("status"), "ok")
+        self.assertEqual(res_webhook.status_code, 401)
+        self.assertEqual(json.loads(res_webhook.data.decode("utf-8")).get("message"), "Invalid webhook signature")
 
+    def test_valid_cashfree_webhook_signature_activates_matching_paid_order(self):
+        """A valid Cashfree signature and matching paid order activate only its account."""
+        email = "signed_webhook@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        secret = "sandbox-webhook-secret"
+        payload = {
+            "data": {
+                "order": {"order_id": f"a_jent_{user_id}_webhook1", "order_amount": 75, "order_currency": "INR"},
+                "payment": {"payment_status": "SUCCESS", "cf_payment_id": "cfpay_test_1"},
+                "customer_details": {"customer_id": f"a_jent_{user_id}", "customer_email": email, "customer_name": "Test User"},
+            }
+        }
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time() * 1000))
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            response = self.client.post(
+                "/api/payment-webhook",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(db.load_users()[email]["subscription_status"], "active")
+
+    def test_replayed_webhook_does_not_extend_subscription_expiry(self):
+        email = "webhook_replay_expiry@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        secret = "sandbox-webhook-secret"
+        payload = {
+            "data": {
+                "order": {"order_id": f"a_jent_{user_id}_replay", "order_amount": 75, "order_currency": "INR"},
+                "payment": {"payment_status": "SUCCESS", "cf_payment_id": "cfpay_replay"},
+                "customer_details": {"customer_id": f"a_jent_{user_id}", "customer_email": email, "customer_name": "Test User"},
+            }
+        }
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time() * 1000))
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        headers = {"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp}
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            first = self.client.post("/api/payment-webhook", data=raw_body, headers=headers)
+            expiry_first = db.load_users()[email]["subscription_expires_at"]
+            second = self.client.post("/api/payment-webhook", data=raw_body, headers=headers)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(db.load_users()[email]["subscription_expires_at"], expiry_first)
+
+    def test_webhook_rejects_stale_signed_timestamp(self):
+        email = "stale_webhook@example.com"
+        self._register_and_login(self.client, email)
+        secret = "sandbox-webhook-secret"
+        raw_body = json.dumps({"data": {}}, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time() * 1000) - 600_000)
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            response = self.client.post(
+                "/api/payment-webhook",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp},
+            )
+        self.assertEqual(response.status_code, 401)
+
+    def test_cashfree_webhook_rejects_wrong_order_amount(self):
+        """A signed webhook for a different amount cannot activate the subscription."""
+        email = "wrong_amount_webhook@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        secret = "sandbox-webhook-secret"
+        payload = {
+            "data": {
+                "order": {"order_id": f"a_jent_{user_id}_wrongamt", "order_amount": 1, "order_currency": "INR"},
+                "payment": {"payment_status": "SUCCESS", "cf_payment_id": "cfpay_wrong"},
+                "customer_details": {"customer_id": f"a_jent_{user_id}", "customer_email": email, "customer_name": "Test User"},
+            }
+        }
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time() * 1000))
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            response = self.client.post(
+                "/api/payment-webhook",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp},
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(db.load_users()[email]["subscription_status"], "trial")
     def test_unauthenticated_payment_requests_rejected(self):
         """Unauthenticated clients cannot access or trigger payment endpoints."""
         token = self._get_csrf_token(self.client)
@@ -302,7 +473,7 @@ class TestPaymentHardening(unittest.TestCase):
         # User A tries to pass User B's email
         res = self.client.post(
             "/api/verify-payment",
-            data=json.dumps({"order_id": "sim_order_test_99", "email": user_b}),
+            data=json.dumps({"order_id": f"a_jent_{db.load_users()[user_a]['user_id']}_test99", "email": user_b}),
             headers={"Content-Type": "application/json", "X-CSRFToken": token},
         )
         self.assertEqual(res.status_code, 200)

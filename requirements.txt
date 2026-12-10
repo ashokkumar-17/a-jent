@@ -10,3 +10,5 @@ flask-limiter>=3.5.0
 argon2-cffi>=23.1.0
 playwright>=1.40.0
 pymongo>=4.6.0
+gunicorn>=22.0.0
+redis>=5.0.0
