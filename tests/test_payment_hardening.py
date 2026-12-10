@@ -205,8 +205,8 @@ class TestPaymentHardening(unittest.TestCase):
             data=json.dumps({"data": {}}),
             headers={"Content-Type": "application/json"},
         )
-        self.assertEqual(res_webhook.status_code, 200)
-        self.assertEqual(json.loads(res_webhook.data.decode("utf-8")).get("status"), "ok")
+        self.assertEqual(res_webhook.status_code, 401)
+        self.assertEqual(json.loads(res_webhook.data.decode("utf-8")).get("message"), "Invalid webhook signature")
 
     def test_unauthenticated_payment_requests_rejected(self):
         """Unauthenticated clients cannot access or trigger payment endpoints."""
