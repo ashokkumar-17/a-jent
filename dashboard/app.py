@@ -239,13 +239,16 @@ import db
 # ── Backfill existing subscribers into users.json on startup ─────────────────
 
 def _backfill_subscribers():
-    """Sync any active subscriptions.json subscribers into users.json.
+    """Sync legacy development subscriptions into the user store.
 
-    This ensures subscribers who paid before the sync logic existed (or who
-    subscribed before registering an account) are picked up by the agent
-    immediately on the next cycle.
+    Production subscriptions are managed by MongoDB and must never be imported
+    from a local JSON file. In particular, stale local records must not restore
+    expired entitlements during application startup.
     """
-    import hashlib as _hl
+    if IS_PRODUCTION:
+        app.logger.info("[Subscription] Skipping legacy JSON backfill in production")
+        return
+
     if not SUBSCRIPTIONS_FILE.exists():
         return
     try:
