@@ -78,6 +78,15 @@ class TestTenantIsolationHardening(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 db.load_users()
 
+    def test_cycle_stats_json_fallback_is_user_scoped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = Path(tmp) / "cycle_stats.json"
+            with patch("db.is_mongodb_connected", return_value=False), patch("db.CYCLE_STATS_FILE", stats_path):
+                db.save_cycle_stats([{"timestamp": "2026-12-10T00:00:00+00:00", "new_matches": 3}], user_id="user-a")
+                db.save_cycle_stats([{"timestamp": "2026-12-10T00:00:00+00:00", "new_matches": 9}], user_id="user-b")
+                self.assertEqual(db.load_cycle_stats("user-a")[-1]["new_matches"], 3)
+                self.assertEqual(db.load_cycle_stats("user-b")[-1]["new_matches"], 9)
+
     def test_scheduler_never_invents_default_subscriber(self):
         with patch("db.load_users", return_value={}):
             self.assertEqual(db.get_all_subscribers(), [])
