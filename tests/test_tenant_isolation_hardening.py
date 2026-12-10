@@ -60,6 +60,14 @@ class TestTenantIsolationHardening(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 db.save_seen({"job": {"title": "private"}}, user_id="user-a")
 
+
+    def test_production_startup_rejects_blank_mongodb_uri(self):
+        with patch("db._is_production", return_value=True), \
+             patch.dict(os.environ, {"MONGODB_URI": ""}), \
+             patch("db.MONGODB_URI", ""):
+            with self.assertRaises(RuntimeError):
+                db.init_db()
+
     def test_production_mongodb_query_error_does_not_fall_back_to_json(self):
         from unittest.mock import MagicMock
         broken_db = MagicMock()
