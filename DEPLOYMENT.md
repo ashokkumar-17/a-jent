@@ -15,6 +15,7 @@ and a shared rate-limit backend is configured.
 - `SUBSCRIPTION_REQUIRED=true`
 - `ALLOW_SIMULATED_PAYMENTS=false`
 - `SESSION_COOKIE_SECURE=true`
+- `ADMIN_EMAILS`: comma-separated administrator email allowlist for global application logs
 - `NUM_PROXIES`: set only to the actual trusted reverse-proxy hop count
 
 Never commit secrets or paste them into issue/PR comments. Configure them in the hosting
