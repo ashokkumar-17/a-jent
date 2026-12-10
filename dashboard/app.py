@@ -1030,7 +1030,7 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
     email_clean = (email or "").strip().lower()
     if not email_clean:
         return None
-    if IS_PRODUCTION and order_id:
+    if order_id:
         if not db.claim_payment_order(order_id, email_clean, payment_id, amount, plan):
             # Duplicate delivery: do not touch expiry or overwrite the current account state.
             return db.load_users().get(email_clean)
