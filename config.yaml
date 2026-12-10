@@ -128,6 +128,7 @@ cover_letter_template: >
   Looking forward to hearing from you!
 
 # ── Subscription (Cashfree Payments) ─────────────────────────────────────────
+allow_simulated_payments: false  # Development-only; never enable in production
 # A-Jent requires an active ₹75/month subscription to send job notifications.
 # Sign up via the dashboard at http://localhost:8765 → Subscription tab.
 #
