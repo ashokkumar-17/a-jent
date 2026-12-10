@@ -1401,7 +1401,6 @@ def api_set_primary_resume():
     user["resume_text"] = target.get("resume_text", "")
     user["resume_updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    _sync_primary_resume_to_base_dir(target)
     db.save_user(user)
 
     log_msg = f"[Primary Resume] Switched primary resume to '{target['filename']}' for {user.get('email')}. Agent will use this resume as source of truth for all matching & actions."
@@ -1444,11 +1443,14 @@ def api_delete_resume():
     user["resumes"] = [r for r in resumes if r.get("id") != target_id]
 
     fp = target.get("file_path")
-    if fp and os.path.exists(fp):
+    private_dir = _resume_storage_dir(str(user.get("user_id") or "")).resolve()
+    if fp:
         try:
-            os.remove(fp)
-        except Exception:
-            pass
+            candidate = Path(fp).resolve()
+            if candidate.is_relative_to(private_dir) and candidate.is_file():
+                candidate.unlink()
+        except (OSError, ValueError):
+            app.logger.warning("[Resume] Could not safely remove resume file for user %s", user.get("user_id"))
 
     if was_primary:
         if user["resumes"]:
@@ -1458,18 +1460,11 @@ def api_delete_resume():
             user["resume_filename"] = new_primary["filename"]
             user["resume_text"] = new_primary.get("resume_text", "")
             user["resume_updated_at"] = datetime.now(timezone.utc).isoformat()
-            _sync_primary_resume_to_base_dir(new_primary)
         else:
             user["primary_resume_id"] = None
             user["resume_filename"] = None
             user["resume_text"] = ""
-            for ext in ALLOWED_RESUME_EXTS:
-                old_p = BASE_DIR / f"resume{ext}"
-                if old_p.exists():
-                    try:
-                        old_p.unlink()
-                    except Exception:
-                        pass
+            # Do not delete a process-wide resume file: it may belong to another account.
 
     db.save_user(user)
 
