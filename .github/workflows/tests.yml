@@ -28,7 +28,6 @@ jobs:
           pip install -r requirements.txt
       - name: Run complete unittest suite
         env:
-          RATELIMIT_ENABLED: "false"
           SUBSCRIPTION_REQUIRED: "false"
           ALLOW_SIMULATED_PAYMENTS: "false"
         run: python -m unittest discover -s tests -v
