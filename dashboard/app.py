@@ -284,22 +284,6 @@ def tail_log(n: int = 200) -> list:
         return []
 
 
-def find_resume():
-    """Return info about the current resume file, or None."""
-    for ext in ALLOWED_RESUME_EXTS:
-        path = BASE_DIR / f"resume{ext}"
-        if path.exists():
-            stat = path.stat()
-            return {
-                "filename": path.name,
-                "size_bytes": stat.st_size,
-                "size_kb": round(stat.st_size / 1024, 1),
-                "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
-                "path": str(path),
-            }
-    return None
-
-
 # -- Subscription helpers ------------------------------------------------------
 
 def load_subscriptions() -> dict:
@@ -1146,31 +1130,6 @@ def _extract_resume_text(path) -> str:
     except Exception as e:
         app.logger.warning(f"[Resume] Could not parse {path}: {e}")
     return ""
-
-
-def _sync_primary_resume_to_base_dir(primary_resume: dict):
-    """Ensure the primary resume file is placed at BASE_DIR / resume{ext} for system-wide fallback and auto-apply."""
-    if not primary_resume:
-        return
-    file_path = primary_resume.get("file_path")
-    if not file_path or not os.path.exists(file_path):
-        return
-    ext = Path(file_path).suffix.lower()
-    if ext not in ALLOWED_RESUME_EXTS:
-        ext = ".pdf"
-    for old_ext in ALLOWED_RESUME_EXTS:
-        old_p = BASE_DIR / f"resume{old_ext}"
-        if old_p.exists():
-            try:
-                old_p.unlink()
-            except Exception:
-                pass
-    dest_p = BASE_DIR / f"resume{ext}"
-    try:
-        import shutil
-        shutil.copyfile(file_path, str(dest_p))
-    except Exception as e:
-        app.logger.warning(f"Could not copy primary resume to base dir: {e}")
 
 
 def _resume_storage_dir(user_id: str) -> Path:
