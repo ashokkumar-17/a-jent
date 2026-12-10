@@ -100,6 +100,20 @@ def claim_payment_order(order_id: str, email: str, payment_id: str, amount: floa
         raise
 
 
+def release_payment_order(order_id: str) -> bool:
+    """Release an unprocessed order claim when entitlement persistence fails, allowing Cashfree retry."""
+    if not order_id or not is_mongodb_connected():
+        if _is_production() and order_id:
+            raise RuntimeError("MongoDB is unavailable; cannot release payment order claim.")
+        return False
+    try:
+        result = _db.payment_orders.delete_one({"order_id": order_id})
+        return result.deleted_count > 0
+    except Exception as e:
+        _fail_closed_on_db_error("payment order claim release", e)
+        raise
+
+
 def _setup_indexes():
     if not _connected or _db is None:
         return
