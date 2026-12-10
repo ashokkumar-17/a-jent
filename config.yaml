@@ -138,5 +138,5 @@ cashfree_app_id: "YOUR_CASHFREE_APP_ID"
 cashfree_secret_key: "YOUR_CASHFREE_SECRET_KEY"
 cashfree_env: "test"          # "test" (sandbox) or "prod" (live)
 subscription_amount: 75       # ₹ per month
-subscription_required: false   # set to false to bypass subscription check (dev mode)
+subscription_required: true    # set false only for local development/testing
 
