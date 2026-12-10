@@ -176,6 +176,31 @@ class TestPaymentHardening(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertNotEqual(db.load_users()[email].get("subscription_status"), "active")
 
+    def test_verify_payment_rejects_paid_order_with_wrong_amount(self):
+        """A Cashfree PAID response with an unexpected amount must not activate a plan."""
+        email = "verify_wrong_amount@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        token = self._get_csrf_token(self.client)
+        response = MagicMock()
+        response.json.return_value = {
+            "order_status": "PAID",
+            "order_amount": 1,
+            "order_currency": "INR",
+            "customer_details": {"customer_email": email, "customer_id": f"a_jent_{user_id}"},
+        }
+        response.raise_for_status.return_value = None
+        order_id = f"a_jent_{user_id}_paidwrong"
+        with patch("dashboard.app.CASHFREE_APP_ID", "sandbox-app-id"), \\
+             patch("dashboard.app.CASHFREE_SECRET", "sandbox-secret"), \\
+             patch("dashboard.app._requests.get", return_value=response):
+            result = self.client.post(
+                "/api/verify-payment",
+                data=json.dumps({"order_id": order_id}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(result.status_code, 400)
+        self.assertEqual(db.load_users()[email]["subscription_status"], "trial")
     def test_simulation_disabled_when_cashfree_live_environment_selected(self):
         """Simulation stays disabled if the Cashfree environment is production/live."""
         email = "live_env_sim_block@example.com"
