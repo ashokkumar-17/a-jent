@@ -1035,7 +1035,8 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
             # Duplicate delivery: do not touch expiry or overwrite the current account state.
             return db.load_users().get(email_clean)
 
-    subs = load_subscriptions()
+    # MongoDB is the production source of truth; subscriptions.json is development-only.
+    subs = {"subscribers": []} if IS_PRODUCTION else load_subscriptions()
     now = datetime.now(timezone.utc)
     plan_clean = plan if plan in ALLOWED_SUBSCRIPTION_PLANS else "monthly"
     duration_days = 31 if plan_clean == "monthly" else 7
@@ -1075,9 +1076,10 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
         })
 
     subs["subscribers"] = subscribers
-    save_subscriptions(subs)
+    if not IS_PRODUCTION:
+        save_subscriptions(subs)
 
-    # ── Sync into users.json / MongoDB with personalized expiry ──────────────────
+    # ── Sync into user storage with personalized expiry ──────────────────────────
     users = db.load_users()
     existing = users.get(email_clean, {})
     uid = user_id or existing.get("user_id") or db.generate_user_id()
