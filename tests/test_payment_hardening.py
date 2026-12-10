@@ -18,6 +18,7 @@ import hmac
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -296,7 +297,7 @@ class TestPaymentHardening(unittest.TestCase):
             }
         }
         raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        timestamp = "1760000000"
+        timestamp = str(int(time.time() * 1000))
         signature = base64.b64encode(
             hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
         ).decode("ascii")
@@ -308,6 +309,49 @@ class TestPaymentHardening(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(db.load_users()[email]["subscription_status"], "active")
+
+    def test_replayed_webhook_does_not_extend_subscription_expiry(self):
+        email = "webhook_replay_expiry@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        secret = "sandbox-webhook-secret"
+        payload = {
+            "data": {
+                "order": {"order_id": f"a_jent_{user_id}_replay", "order_amount": 75, "order_currency": "INR"},
+                "payment": {"payment_status": "SUCCESS", "cf_payment_id": "cfpay_replay"},
+                "customer_details": {"customer_id": f"a_jent_{user_id}", "customer_email": email, "customer_name": "Test User"},
+            }
+        }
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time() * 1000))
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        headers = {"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp}
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            first = self.client.post("/api/payment-webhook", data=raw_body, headers=headers)
+            expiry_first = db.load_users()[email]["subscription_expires_at"]
+            second = self.client.post("/api/payment-webhook", data=raw_body, headers=headers)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(db.load_users()[email]["subscription_expires_at"], expiry_first)
+
+    def test_webhook_rejects_stale_signed_timestamp(self):
+        email = "stale_webhook@example.com"
+        self._register_and_login(self.client, email)
+        secret = "sandbox-webhook-secret"
+        raw_body = json.dumps({"data": {}}, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time() * 1000) - 600_000)
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            response = self.client.post(
+                "/api/payment-webhook",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp},
+            )
+        self.assertEqual(response.status_code, 401)
 
     def test_cashfree_webhook_rejects_wrong_order_amount(self):
         """A signed webhook for a different amount cannot activate the subscription."""
@@ -323,7 +367,7 @@ class TestPaymentHardening(unittest.TestCase):
             }
         }
         raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        timestamp = "1760000001"
+        timestamp = str(int(time.time() * 1000))
         signature = base64.b64encode(
             hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
         ).decode("ascii")
