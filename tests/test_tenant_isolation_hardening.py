@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import db
 import job_search_agent
-from dashboard.app import _resume_storage_dir
+from dashboard.app import _resume_storage_dir, _activate_subscription
 
 
 class TestTenantIsolationHardening(unittest.TestCase):
@@ -30,6 +30,26 @@ class TestTenantIsolationHardening(unittest.TestCase):
                 self.assertEqual(set(db.load_applied("user-a")), {"job-a"})
                 self.assertEqual(set(db.load_applied("user-b")), {"job-b"})
 
+
+
+    def test_payment_order_claim_is_unique_in_mongodb(self):
+        from pymongo.errors import DuplicateKeyError
+        from unittest.mock import MagicMock
+        mock_db = MagicMock()
+        mock_db.payment_orders.insert_one.side_effect = [None, DuplicateKeyError("duplicate")]
+        with patch("db.is_mongodb_connected", return_value=True), patch("db._db", mock_db):
+            self.assertTrue(db.claim_payment_order("order-1", "a@example.com", "pay-1", 75, "monthly"))
+            self.assertFalse(db.claim_payment_order("order-1", "a@example.com", "pay-1", 75, "monthly"))
+
+    def test_duplicate_production_payment_does_not_reactivate_or_extend(self):
+        current = {"email": "paid@example.com", "subscription_status": "active", "order_id": "order-1"}
+        with patch("dashboard.app.IS_PRODUCTION", True), \
+             patch("dashboard.app.db.claim_payment_order", return_value=False), \
+             patch("dashboard.app.db.load_users", return_value={"paid@example.com": current}), \
+             patch("dashboard.app.load_subscriptions") as load_subscriptions:
+            result = _activate_subscription("paid@example.com", "Paid", "order-1", "pay-1", 75)
+        self.assertEqual(result, current)
+        load_subscriptions.assert_not_called()
 
     def test_production_never_uses_json_when_mongodb_is_unavailable(self):
         with patch("db._is_production", return_value=True), patch("db.is_mongodb_connected", return_value=False):
