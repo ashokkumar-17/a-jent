@@ -189,47 +189,30 @@ SYNONYM_MAP = job_matcher.SYNONYM_MAP
 # -----------------------------------------------------------------------
 # SUBSCRIPTION GATE
 # -----------------------------------------------------------------------
-def check_subscription() -> bool:
-    """
-    Returns True if an active subscription is found in subscriptions.json,
-    or if SUBSCRIPTION_REQUIRED is False (dev bypass).
-    Logs a clear warning if subscription is missing/expired.
-    """
+def check_subscription(user: dict | str = None) -> bool:
+    """Check one account's entitlement; never let another subscriber unlock it."""
     if not SUBSCRIPTION_REQUIRED:
         return True
-    if not SUBSCRIPTIONS_FILE.exists():
-        log.warning(
-            "[Subscription] No subscription found. "
-            "Visit http://localhost:8765 → 💳 Subscription tab to subscribe for ₹75/month. "
-            "Notifications are paused until an active subscription exists."
+    if isinstance(user, str):
+        users = db.load_users()
+        user = next(
+            (record for email, record in users.items()
+             if record.get("user_id") == user or email == user),
+            None,
         )
+    if not isinstance(user, dict):
+        return False
+    if user.get("subscription_status") not in ("active", "trial", "dev"):
+        return False
+    expiry_text = user.get("subscription_expires_at")
+    if not expiry_text:
         return False
     try:
-        with open(SUBSCRIPTIONS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        from datetime import timedelta
-        now = datetime.now(timezone.utc)
-        for sub in reversed(data.get("subscribers", [])):
-            if sub.get("status") != "active":
-                continue
-            try:
-                sub_date = datetime.fromisoformat(sub["subscribed_at"])
-                if now - sub_date <= timedelta(days=31):
-                    log.info(
-                        f"[Subscription] Active — {sub.get('email', '')} "
-                        f"(subscribed {sub_date.strftime('%Y-%m-%d')})"
-                    )
-                    return True
-            except Exception:
-                return True  # date parse failure → treat as valid
-        # All records expired
-        log.warning(
-            "[Subscription] Subscription expired. "
-            "Visit http://localhost:8765 → 💳 Subscription tab to renew for ₹75/month."
-        )
-        return False
-    except Exception as e:
-        log.warning(f"[Subscription] Could not read subscriptions.json: {e}")
+        expiry = datetime.fromisoformat(expiry_text)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return expiry > datetime.now(timezone.utc)
+    except (TypeError, ValueError):
         return False
 
 
