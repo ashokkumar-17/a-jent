@@ -301,23 +301,16 @@ def save_subscriptions(data: dict):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
-def get_active_subscriber() -> dict | None:
-    """Return the most recent active subscriber record, or None."""
+def get_active_subscriber(email: str = None) -> dict | None:
+    """Return an active entitlement only for the explicitly requested account."""
     if not SUBSCRIPTION_REQ:
         return {"email": "dev-bypass", "status": "active", "plan": "dev"}
-    data = load_subscriptions()
-    now = datetime.now(timezone.utc)
-    for sub in reversed(data.get("subscribers", [])):
-        if sub.get("status") != "active":
-            continue
-        # Check monthly expiry: subscribed_at + 31 days
-        try:
-            sub_date = datetime.fromisoformat(sub["subscribed_at"])
-            if now - sub_date <= timedelta(days=31):
-                return sub
-        except Exception:
-            return sub  # if date parsing fails, treat as valid
-    return None
+    if not email:
+        return None
+    user = db.load_users().get(email.strip().lower())
+    if not user or not _user_has_active_subscription(user):
+        return None
+    return user
 
 
 def _cf_headers() -> dict:
