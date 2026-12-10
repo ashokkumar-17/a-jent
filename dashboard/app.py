@@ -65,7 +65,7 @@ SIMULATED_PAYMENTS_ENABLED = str(_gcfg("allow_simulated_payments", "false")).low
 
 def _simulation_enabled() -> bool:
     """Simulated payments are development-only and must be explicitly enabled."""
-    return SIMULATED_PAYMENTS_ENABLED and not IS_PRODUCTION
+    return SIMULATED_PAYMENTS_ENABLED and not IS_PRODUCTION and str(CASHFREE_ENV).lower() != "prod"
 
 # Cashfree base URLs
 _CF_BASE = (
