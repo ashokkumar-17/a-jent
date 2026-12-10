@@ -161,11 +161,9 @@ app.config.update(
 )
 
 if RATELIMIT_STORAGE_URI.startswith("memory://") and IS_PRODUCTION:
-    import logging
-    logging.getLogger("werkzeug").warning(
-        "[SECURITY WARNING] Rate limiter is using memory:// storage backend in production. "
-        "For multi-worker deployments (e.g. Gunicorn/uWSGI), configure RATELIMIT_STORAGE_URI "
-        "with a shared backend like Redis (e.g., redis://localhost:6379/0)."
+    raise RuntimeError(
+        "A shared rate-limit backend is required in production. "
+        "Configure RATELIMIT_STORAGE_URI with Redis before starting the application."
     )
 
 limiter = Limiter(
@@ -656,13 +654,10 @@ def api_subscribe_email():
 
 @app.route("/api/health")
 def api_health():
+    # Keep unauthenticated health checks intentionally non-diagnostic.
     return jsonify({
         "status": "ok",
-        "dashboard_version": "4.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "seen_jobs_exists": SEEN_JOBS_FILE.exists(),
-        "log_exists": LOG_FILE.exists(),
-        "mongodb_connected": db.is_mongodb_connected(),
     })
 
 
