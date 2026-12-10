@@ -35,6 +35,10 @@ class TestPaymentHardening(unittest.TestCase):
         app.config["WTF_CSRF_ENABLED"] = True
 
     def setUp(self):
+        self.simulation_patcher = patch("dashboard.app.SIMULATED_PAYMENTS_ENABLED", True)
+        self.simulation_patcher.start()
+        self.production_patcher = patch("dashboard.app.IS_PRODUCTION", False)
+        self.production_patcher.start()
         limiter.reset()
         self.client = app.test_client()
         # Backup subscriptions file if present
@@ -46,6 +50,8 @@ class TestPaymentHardening(unittest.TestCase):
                 pass
 
     def tearDown(self):
+        self.simulation_patcher.stop()
+        self.production_patcher.stop()
         limiter.reset()
         if self._backup_subs is not None:
             try:
@@ -153,6 +159,35 @@ class TestPaymentHardening(unittest.TestCase):
         self.assertEqual(users[email]["subscription_status"], "active")
         self.assertEqual(users[email]["plan"], "monthly")
 
+    def test_simulated_payments_are_disabled_in_production(self):
+        """Explicit simulation requests cannot activate a subscription in production."""
+        email = "production_sim_block@example.com"
+        self._register_and_login(self.client, email)
+        token = self._get_csrf_token(self.client)
+        with patch("dashboard.app.IS_PRODUCTION", True):
+            response = self.client.post(
+                "/api/create-order",
+                data=json.dumps({"plan": "monthly", "simulate": True}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(response.status_code, 403)
+        self.assertNotEqual(db.load_users()[email].get("subscription_status"), "active")
+
+    def test_missing_gateway_credentials_fail_closed(self):
+        """Missing gateway credentials do not grant free subscriptions by default."""
+        email = "missing_gateway@example.com"
+        self._register_and_login(self.client, email)
+        token = self._get_csrf_token(self.client)
+        with patch("dashboard.app.SIMULATED_PAYMENTS_ENABLED", False), \
+             patch("dashboard.app.CASHFREE_APP_ID", ""), \
+             patch("dashboard.app.CASHFREE_SECRET", ""):
+            response = self.client.post(
+                "/api/create-order",
+                data=json.dumps({"plan": "monthly"}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(db.load_users()[email].get("subscription_status"), "trial")
     def test_invalid_plan_is_rejected_safely(self):
         """Requesting an invalid plan returns HTTP 400 and preserves existing subscription."""
         email = "invalid_plan_user@example.com"
@@ -302,7 +337,7 @@ class TestPaymentHardening(unittest.TestCase):
         # User A tries to pass User B's email
         res = self.client.post(
             "/api/verify-payment",
-            data=json.dumps({"order_id": "sim_order_test_99", "email": user_b}),
+            data=json.dumps({"order_id": f"a_jent_{db.load_users()[user_a]['user_id']}_test99", "email": user_b}),
             headers={"Content-Type": "application/json", "X-CSRFToken": token},
         )
         self.assertEqual(res.status_code, 200)
