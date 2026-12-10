@@ -28,6 +28,12 @@ Install `requirements.txt` and run the included Procfile command, or:
 gunicorn --bind 0.0.0.0:$PORT --workers 2 --threads 4 --timeout 120 wsgi:app
 ```
 
+The current manual-search in-flight guard is process-local and searches run in
+background threads, not a durable queue. Keep this deployment to one application
+instance and one Gunicorn worker. Do not scale horizontally or add workers until a
+shared distributed lock and durable task queue (for example Redis + Celery/RQ) are
+implemented and tested. A process restart can interrupt an in-flight search.
+
 Terminate TLS at a trusted reverse proxy/load balancer. Restrict MongoDB and Redis
 network access to the application. Persist user resume uploads on a private durable
 volume or move them to private object storage before using ephemeral/multi-instance
