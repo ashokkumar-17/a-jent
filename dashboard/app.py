@@ -1190,15 +1190,10 @@ def _ensure_user_resumes(user: dict) -> list:
     # Backward compatibility: if user has existing resume_text or resume_filename but empty resumes
     if not resumes and (user.get("resume_text") or user.get("resume_filename")):
         fn = user.get("resume_filename") or "resume.pdf"
-        fpath = BASE_DIR / fn
-        if not fpath.exists():
-            for ext in ALLOWED_RESUME_EXTS:
-                candidate = BASE_DIR / f"resume{ext}"
-                if candidate.exists():
-                    fpath = candidate
-                    fn = candidate.name
-                    break
-        size_bytes = fpath.stat().st_size if fpath.exists() else len((user.get("resume_text") or "").encode("utf-8"))
+        # Resolve legacy files only inside this account's private upload directory.
+        uid = str(user.get("user_id") or "")
+        fpath = BASE_DIR / "uploads" / "resumes" / uid / fn
+        size_bytes = fpath.stat().st_size if fpath.is_file() else len((user.get("resume_text") or "").encode("utf-8"))
         res_id = f"res_{uuid.uuid4().hex[:8]}"
         initial_entry = {
             "id": res_id,
@@ -1295,7 +1290,7 @@ def api_upload_resume():
         return jsonify({"error": f"Unsupported file type '{ext}'. Use PDF or DOCX."}), 400
     header = f.stream.read(8)
     f.stream.seek(0)
-    if (ext == ".pdf" and not header.startswith(b"%PDF-")) or (ext == ".docx" and not header.startswith(b"PK\\x03\\x04")):
+    if (ext == ".pdf" and not header.startswith(b"%PDF-")) or (ext == ".docx" and not header.startswith(b"PK\x03\x04")):
         return jsonify({"error": "File content does not match the selected PDF/DOCX type."}), 400
 
     uid = _get_current_user_id()
@@ -1338,9 +1333,7 @@ def api_upload_resume():
     user["resume_text"] = resume_text
     user["resume_updated_at"] = new_resume["uploaded_at"]
 
-    # Sync to BASE_DIR / resume{ext} for system-wide fallbacks and auto-apply
-    _sync_primary_resume_to_base_dir(new_resume)
-
+    # Keep each resume inside its account-private upload directory.
     db.save_user(user)
 
     # Log to agent.log
