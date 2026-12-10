@@ -30,6 +30,26 @@ class TestTenantIsolationHardening(unittest.TestCase):
                 self.assertEqual(set(db.load_applied("user-a")), {"job-a"})
                 self.assertEqual(set(db.load_applied("user-b")), {"job-b"})
 
+
+    def test_production_never_uses_json_when_mongodb_is_unavailable(self):
+        with patch("db._is_production", return_value=True), patch("db.is_mongodb_connected", return_value=False):
+            with self.assertRaises(RuntimeError):
+                db.load_users()
+            with self.assertRaises(RuntimeError):
+                db.save_user({"email": "must-not-write@example.com"})
+            with self.assertRaises(RuntimeError):
+                db.save_seen({"job": {"title": "private"}}, user_id="user-a")
+
+    def test_production_mongodb_query_error_does_not_fall_back_to_json(self):
+        from unittest.mock import MagicMock
+        broken_db = MagicMock()
+        broken_db.users.find.side_effect = RuntimeError("database unavailable")
+        with patch("db._is_production", return_value=True), \
+             patch("db.is_mongodb_connected", return_value=True), \
+             patch("db._db", broken_db):
+            with self.assertRaises(RuntimeError):
+                db.load_users()
+
     def test_scheduler_never_invents_default_subscriber(self):
         with patch("db.load_users", return_value={}):
             self.assertEqual(db.get_all_subscribers(), [])
