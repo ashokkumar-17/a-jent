@@ -86,6 +86,8 @@ def _setup_indexes():
 init_db()
 
 def load_seen(user_id: str = None) -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production seen-job read.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -121,6 +123,8 @@ def load_seen(user_id: str = None) -> dict:
     return {}
 
 def save_seen(seen_dict: dict, user_id: str = None):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production seen-job write.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -164,6 +168,8 @@ def save_seen(seen_dict: dict, user_id: str = None):
         log.warning(f'[DB] Save seen_jobs.json error: {e}')
 
 def load_applied(user_id: str = None) -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production application read.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -202,6 +208,8 @@ def load_applied(user_id: str = None) -> dict:
     return {}
 
 def save_applied(data: dict, user_id: str = None):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production application write.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -297,6 +305,8 @@ def stage_label(status: str) -> str:
     return {'skipped': 'skipped', 'failed': 'error'}.get(status, status)
 
 def load_cycle_stats() -> list:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production cycle-stat read.")
     if is_mongodb_connected():
         try:
             stats = []
@@ -318,6 +328,8 @@ def load_cycle_stats() -> list:
     return []
 
 def save_cycle_stats(stats: list):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production cycle-stat write.")
     if is_mongodb_connected():
         try:
             if stats:
@@ -336,6 +348,8 @@ def save_cycle_stats(stats: list):
         log.warning(f'[DB] Save cycle_stats.json error: {e}')
 
 def save_raw_jobs(jobs_list: list):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production job write.")
     if not is_mongodb_connected() or not jobs_list:
         return
     try:
@@ -364,6 +378,8 @@ def save_raw_jobs(jobs_list: list):
         log.warning(f'[DB] MongoDB save_raw_jobs error: {type(e).__name__}')
 
 def get_user_profile(user_id: str = None) -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production profile read.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -376,6 +392,8 @@ def get_user_profile(user_id: str = None) -> dict:
     return {'user_id': uid}
 
 def save_user_profile(profile_data: dict, user_id: str = None):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production profile write.")
     uid = user_id or DEFAULT_USER_ID
     if is_mongodb_connected():
         try:
@@ -461,6 +479,8 @@ def _hash_password(password: str, salt: str = None) -> tuple:
     return hashed, salt
 
 def load_users() -> dict:
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production user read.")
     if is_mongodb_connected():
         try:
             users = {}
@@ -481,6 +501,8 @@ def load_users() -> dict:
     return {}
 
 def save_user(user_doc: dict):
+    if _is_production() and not is_mongodb_connected():
+        raise RuntimeError("MongoDB is unavailable; refusing production user write.")
     email = user_doc.get('email')
     if not email:
         return
