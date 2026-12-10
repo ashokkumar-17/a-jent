@@ -759,7 +759,7 @@ def api_create_order():
     customer_email = user["email"].strip().lower()
     user_id = user["user_id"]
 
-    order_id = f"a_jent_{user_id}_{uuid.uuid4().hex[:6]}"
+    order_id = f"a_jent_{user_id}_{uuid.uuid4().hex}"
 
     credentials_configured = bool(
         CASHFREE_APP_ID and CASHFREE_SECRET
@@ -1142,7 +1142,17 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
     }
     if "created_at" not in user_doc:
         user_doc["created_at"] = now.isoformat()
-    db.save_user(user_doc)
+    try:
+        db.save_user(user_doc)
+    except Exception:
+        # A claimed order must not become permanently un-retryable if the
+        # entitlement write fails. Cashfree retries can safely reclaim it.
+        if order_id:
+            try:
+                db.release_payment_order(order_id)
+            except Exception:
+                app.logger.exception("[Payment] Could not release failed order claim")
+        raise
     return user_doc
 
 
