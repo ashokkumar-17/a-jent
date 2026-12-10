@@ -829,10 +829,14 @@ def api_create_order():
 def api_payment_success():
     """Cashfree redirects here after payment. Verify and activate subscription."""
     order_id = (request.args.get("order_id") or "").strip()
-    email    = (request.args.get("email") or "").strip().lower()
 
     activated = False
-    if order_id and CASHFREE_APP_ID and "YOUR_CASHFREE" not in CASHFREE_APP_ID:
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
+    )
+    if order_id and credentials_configured:
         try:
             if order_id.replace("_", "").replace("-", "").isalnum() and len(order_id) <= 100:
                 resp = _requests.get(
@@ -843,16 +847,29 @@ def api_payment_success():
                 resp.raise_for_status()
                 order_data = resp.json()
                 status = order_data.get("order_status", "")
-                if status == "PAID":
+                customer = order_data.get("customer_details") or {}
+                customer_email = (customer.get("customer_email") or "").strip().lower()
+                account = db.load_users().get(customer_email, {})
+                expected_customer_id = f"a_jent_{account.get('user_id', '')}"
+                amount_matches = float(order_data.get("order_amount", 0)) == float(SUBSCRIPTION_AMT)
+                currency_matches = order_data.get("order_currency") == "INR"
+                if (
+                    status == "PAID"
+                    and account
+                    and customer.get("customer_id") == expected_customer_id
+                    and order_id.startswith(f"a_jent_{account.get('user_id', '')}_")
+                    and amount_matches
+                    and currency_matches
+                ):
                     payments = order_data.get("order_payment_details", {})
                     payment_id = str(payments.get("payment_id", order_id))
-                    customer = order_data.get("customer_details", {})
                     _activate_subscription(
-                        email=email or customer.get("customer_email", ""),
+                        email=customer_email,
                         name=customer.get("customer_name", ""),
                         order_id=order_id,
                         payment_id=payment_id,
                         amount=SUBSCRIPTION_AMT,
+                        user_id=account.get("user_id"),
                     )
                     activated = True
         except Exception as e:
