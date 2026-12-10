@@ -63,6 +63,12 @@ def _user_scoped_json_path(base_path: Path, user_id: str = None) -> Path:
     return base_path.with_name(f"{base_path.stem}.{digest}{base_path.suffix}")
 
 
+def _fail_closed_on_db_error(operation: str, error: Exception) -> None:
+    """Never switch a live production service to local JSON after a MongoDB error."""
+    if _is_production():
+        raise RuntimeError(f"MongoDB {operation} failed; refusing local JSON fallback.") from error
+
+
 def _setup_indexes():
     if not _connected or _db is None:
         return
@@ -74,7 +80,8 @@ def _setup_indexes():
         _db.user_profiles.create_index('user_id', unique=True)
         _db.users.create_index('user_id', unique=True, sparse=True)
     except Exception as e:
-        log.warning(f'[DB] Error creating index: {e}')
+        _fail_closed_on_db_error("index setup", e)
+        log.warning(f'[DB] Error creating index: {type(e).__name__}')
 
 init_db()
 
@@ -97,7 +104,10 @@ def load_seen(user_id: str = None) -> dict:
                     }
             return seen_dict
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_seen failed: {e}')
+            _fail_closed_on_db_error("load_seen", e)
+            log.warning(f'[DB] MongoDB load_seen failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local seen-job files in production.")
     scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
     if scoped_file.exists():
         try:
@@ -141,8 +151,11 @@ def save_seen(seen_dict: dict, user_id: str = None):
                 ops.append(pymongo.UpdateOne({'user_id': uid, 'job_id': jid}, {'$set': doc}, upsert=True))
             if ops:
                 _db.seen_jobs.bulk_write(ops)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_seen error: {e}')
+            _fail_closed_on_db_error("save_seen", e)
+            log.warning(f'[DB] MongoDB save_seen error: {type(e).__name__}')
     try:
         scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
         with open(scoped_file, 'w', encoding='utf-8') as f:
@@ -175,7 +188,10 @@ def load_applied(user_id: str = None) -> dict:
                     }
             return applied
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_applied failed: {e}')
+            _fail_closed_on_db_error("load_applied", e)
+            log.warning(f'[DB] MongoDB load_applied failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local applied-job files in production.")
     scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
     if scoped_file.exists():
         try:
@@ -212,8 +228,11 @@ def save_applied(data: dict, user_id: str = None):
                 ops.append(pymongo.UpdateOne({'user_id': uid, 'job_id': jid}, {'$set': doc}, upsert=True))
             if ops:
                 _db.applied_jobs.bulk_write(ops)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_applied error: {e}')
+            _fail_closed_on_db_error("save_applied", e)
+            log.warning(f'[DB] MongoDB save_applied error: {type(e).__name__}')
     try:
         scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
         with open(scoped_file, 'w', encoding='utf-8') as f:
@@ -286,7 +305,10 @@ def load_cycle_stats() -> list:
             if stats:
                 return stats
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_cycle_stats failed: {e}')
+            _fail_closed_on_db_error("load_cycle_stats", e)
+            log.warning(f'[DB] MongoDB load_cycle_stats failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local cycle-stat files in production.")
     if CYCLE_STATS_FILE.exists():
         try:
             with open(CYCLE_STATS_FILE, 'r', encoding='utf-8') as f:
@@ -301,8 +323,11 @@ def save_cycle_stats(stats: list):
             if stats:
                 latest = stats[-1]
                 _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'$set': latest}, upsert=True)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_cycle_stats error: {e}')
+            _fail_closed_on_db_error("save_cycle_stats", e)
+            log.warning(f'[DB] MongoDB save_cycle_stats error: {type(e).__name__}')
     LOG_DIR.mkdir(exist_ok=True)
     try:
         with open(CYCLE_STATS_FILE, 'w', encoding='utf-8') as f:
@@ -335,7 +360,8 @@ def save_raw_jobs(jobs_list: list):
         if ops:
             _db.jobs.bulk_write(ops)
     except Exception as e:
-        log.warning(f'[DB] MongoDB save_raw_jobs error: {e}')
+        _fail_closed_on_db_error("save_raw_jobs", e)
+        log.warning(f'[DB] MongoDB save_raw_jobs error: {type(e).__name__}')
 
 def get_user_profile(user_id: str = None) -> dict:
     uid = user_id or DEFAULT_USER_ID
@@ -345,7 +371,8 @@ def get_user_profile(user_id: str = None) -> dict:
             if doc:
                 return doc
         except Exception as e:
-            log.warning(f'[DB] MongoDB get_user_profile failed: {e}')
+            _fail_closed_on_db_error("get_user_profile", e)
+            log.warning(f'[DB] MongoDB get_user_profile failed: {type(e).__name__}')
     return {'user_id': uid}
 
 def save_user_profile(profile_data: dict, user_id: str = None):
@@ -356,7 +383,8 @@ def save_user_profile(profile_data: dict, user_id: str = None):
             profile_data['updated_at'] = datetime.now(timezone.utc).isoformat()
             _db.user_profiles.update_one({'user_id': uid}, {'$set': profile_data}, upsert=True)
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_user_profile error: {e}')
+            _fail_closed_on_db_error("save_user_profile", e)
+            log.warning(f'[DB] MongoDB save_user_profile error: {type(e).__name__}')
 
 # ── Multi-Tenant SaaS User Authentication & Subscriber Helpers ───────────────
 
@@ -440,7 +468,10 @@ def load_users() -> dict:
                 users[doc['email']] = doc
             return users
         except Exception as e:
-            log.warning(f'[DB] MongoDB load_users failed: {e}')
+            _fail_closed_on_db_error("load_users", e)
+            log.warning(f'[DB] MongoDB load_users failed: {type(e).__name__}')
+    if _is_production():
+        raise RuntimeError("MongoDB is unavailable; refusing local user files in production.")
     if USERS_FILE.exists():
         try:
             with open(USERS_FILE, 'r', encoding='utf-8') as f:
@@ -459,8 +490,11 @@ def save_user(user_doc: dict):
             if 'salt' not in user_doc:
                 update_spec['$unset'] = {'salt': ''}
             _db.users.update_one({'email': email}, update_spec, upsert=True)
+            if _is_production():
+                return
         except Exception as e:
-            log.warning(f'[DB] MongoDB save_user error: {e}')
+            _fail_closed_on_db_error("save_user", e)
+            log.warning(f'[DB] MongoDB save_user error: {type(e).__name__}')
     users = load_users()
     users[email] = user_doc
     try:
