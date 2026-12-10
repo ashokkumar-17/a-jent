@@ -191,9 +191,7 @@ class TestPaymentHardening(unittest.TestCase):
         }
         response.raise_for_status.return_value = None
         order_id = f"a_jent_{user_id}_paidwrong"
-        with patch("dashboard.app.CASHFREE_APP_ID", "sandbox-app-id"), \\
-             patch("dashboard.app.CASHFREE_SECRET", "sandbox-secret"), \\
-             patch("dashboard.app._requests.get", return_value=response):
+        with patch("dashboard.app.CASHFREE_APP_ID", "sandbox-app-id"), patch("dashboard.app.CASHFREE_SECRET", "sandbox-secret"), patch("dashboard.app._requests.get", return_value=response):
             result = self.client.post(
                 "/api/verify-payment",
                 data=json.dumps({"order_id": order_id}),
