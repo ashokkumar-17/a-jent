@@ -37,7 +37,8 @@ APPLIED_JOBS_FILE = BASE_DIR / "applied_jobs.json"
 SUBSCRIPTIONS_FILE = BASE_DIR / "subscriptions.json"
 DASHBOARD_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
 
-ALLOWED_RESUME_EXTS = {".pdf", ".docx", ".doc"}
+ALLOWED_RESUME_EXTS = {".pdf", ".docx"}
+MAX_RESUME_UPLOAD_BYTES = 5 * 1024 * 1024
 
 # ── Cashfree / Subscription config ───────────────────────────────────────────
 def _load_yaml_cfg() -> dict:
@@ -80,6 +81,7 @@ _CF_JS = (
 )
 
 app = Flask(__name__, static_folder=str(DASHBOARD_DIR), static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = MAX_RESUME_UPLOAD_BYTES
 
 # ── Session & Security Configuration ──────────────────────────────────────────
 def _get_secret_key() -> str:
@@ -443,8 +445,8 @@ def api_auth_register():
     
     if not email or "@" not in email:
         return jsonify({"error": "Valid email address required"}), 400
-    if not password or len(password) < 4:
-        return jsonify({"error": "Password must be at least 4 characters"}), 400
+    if not password or len(password) < 12:
+        return jsonify({"error": "Password must be at least 12 characters"}), 400
 
     user = db.create_user(email, password, name)
     if not user:
@@ -987,6 +989,16 @@ def api_payment_webhook():
     timestamp = request.headers.get("x-webhook-timestamp", "")
     if not _verify_cashfree_webhook_signature(raw_body, signature, timestamp, CASHFREE_SECRET):
         return jsonify({"status": "error", "message": "Invalid webhook signature"}), 401
+    # Cashfree timestamps are Unix milliseconds. Reject stale/future signed payloads
+    # so a captured webhook cannot be replayed indefinitely.
+    try:
+        timestamp_ms = int(timestamp)
+        event_time = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - event_time).total_seconds()
+        if age_seconds < -60 or age_seconds > 300:
+            return jsonify({"status": "error", "message": "Webhook timestamp outside allowed window"}), 401
+    except (TypeError, ValueError, OverflowError, OSError):
+        return jsonify({"status": "error", "message": "Invalid webhook timestamp"}), 401
 
     try:
         data = json.loads(raw_body.decode("utf-8"))
@@ -1063,11 +1075,12 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
                 break
 
     if existing_sub:
-        # Idempotent update
+        # A duplicate delivery must not extend an existing entitlement.
         existing_sub["status"] = "active"
         existing_sub["plan"] = plan_clean
         existing_sub["amount"] = amount
         existing_sub["payment_id"] = payment_id or existing_sub.get("payment_id")
+        existing_sub.setdefault("subscribed_at", now.isoformat())
         existing_sub["updated_at"] = now.isoformat()
     else:
         # Supersede old active subscriptions for this email
@@ -1092,6 +1105,15 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
     users = db.load_users()
     existing = users.get(email_clean, {})
     uid = user_id or existing.get("user_id") or db.generate_user_id()
+    # Replayed order IDs retain the original paid-through date.
+    original_subscription_time = now
+    if existing_sub:
+        try:
+            original_subscription_time = datetime.fromisoformat(existing_sub.get("subscribed_at", now.isoformat()))
+            if original_subscription_time.tzinfo is None:
+                original_subscription_time = original_subscription_time.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            original_subscription_time = now
     user_doc = {
         **existing,
         "user_id": uid,
@@ -1099,8 +1121,8 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
         "name": name or existing.get("name") or email_clean.split("@")[0],
         "subscription_status": "active",
         "plan": plan_clean,
-        "subscribed_at": now.isoformat(),
-        "subscription_expires_at": (now + timedelta(days=duration_days)).isoformat(),
+        "subscribed_at": original_subscription_time.isoformat(),
+        "subscription_expires_at": (original_subscription_time + timedelta(days=duration_days)).isoformat(),
         "order_id": order_id,
         "payment_id": payment_id,
     }
@@ -1271,6 +1293,10 @@ def api_upload_resume():
     ext = Path(orig_filename).suffix.lower()
     if ext not in ALLOWED_RESUME_EXTS:
         return jsonify({"error": f"Unsupported file type '{ext}'. Use PDF or DOCX."}), 400
+    header = f.stream.read(8)
+    f.stream.seek(0)
+    if (ext == ".pdf" and not header.startswith(b"%PDF-")) or (ext == ".docx" and not header.startswith(b"PK\\x03\\x04")):
+        return jsonify({"error": "File content does not match the selected PDF/DOCX type."}), 400
 
     uid = _get_current_user_id()
     user = _find_session_user()
@@ -1497,12 +1523,37 @@ def _user_has_resume(user: dict) -> bool:
     return bool(user.get("resume_text"))
 
 
+def _user_has_active_subscription(user: dict) -> bool:
+    """Fail closed unless this account has a valid, unexpired entitlement."""
+    if not SUBSCRIPTION_REQ:
+        return True
+    if not isinstance(user, dict) or user.get("subscription_status") not in ("active", "trial", "dev"):
+        return False
+    expires_at = user.get("subscription_expires_at")
+    if not expires_at:
+        return False
+    try:
+        expiry = datetime.fromisoformat(expires_at)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return expiry > datetime.now(timezone.utc)
+    except (TypeError, ValueError):
+        return False
+
+
 @app.route("/api/start-search", methods=["POST"])
 @require_auth
 def api_start_search():
     user = get_current_user()
     if not user:
         return jsonify({"error": "Authentication required. Please log in."}), 401
+
+    if not _user_has_active_subscription(user):
+        return jsonify({
+            "success": False,
+            "status": "subscription_required",
+            "message": "An active subscription is required to start a job search.",
+        }), 402
 
     if not _user_has_resume(user):
         return jsonify({
