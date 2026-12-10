@@ -61,6 +61,11 @@ CASHFREE_SECRET     = _gcfg("cashfree_secret_key", "")
 CASHFREE_ENV        = _gcfg("cashfree_env", "test")   # "test" or "prod"
 SUBSCRIPTION_AMT    = int(_gcfg("subscription_amount", 75))
 SUBSCRIPTION_REQ    = str(_gcfg("subscription_required", "true")).lower() == "true"
+SIMULATED_PAYMENTS_ENABLED = str(_gcfg("allow_simulated_payments", "false")).lower() == "true"
+
+def _simulation_enabled() -> bool:
+    """Simulated payments are development-only and must be explicitly enabled."""
+    return SIMULATED_PAYMENTS_ENABLED and not IS_PRODUCTION
 
 # Cashfree base URLs
 _CF_BASE = (
@@ -746,9 +751,18 @@ def api_create_order():
 
     order_id = f"a_jent_{user_id}_{uuid.uuid4().hex[:6]}"
 
-    # Prototype Activation:
-    # If Cashfree credentials are missing, placeholder, or simulation requested, provide seamless activation
-    if not CASHFREE_APP_ID or not CASHFREE_SECRET or "YOUR_CASHFREE" in CASHFREE_APP_ID or body.get("simulate"):
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
+    )
+    simulation_requested = bool(body.get("simulate"))
+
+    if simulation_requested and not _simulation_enabled():
+        return jsonify({"error": "Simulated payments are disabled."}), 403
+    if not credentials_configured and not _simulation_enabled():
+        return jsonify({"error": "Payment gateway is not configured."}), 503
+    if simulation_requested or not credentials_configured:
         _activate_subscription(
             email=customer_email,
             name=customer_name,
@@ -761,7 +775,7 @@ def api_create_order():
         return jsonify({
             "success": True,
             "simulated": True,
-            "message": f"Personalized subscription activated for {customer_email}!",
+            "message": f"Development-mode subscription activated for {customer_email}.",
             "order_id": order_id,
             "plan": req_plan,
         })
@@ -874,8 +888,18 @@ def api_verify_payment():
     customer_name = (user.get("name") or "").strip() or customer_email.split("@")[0]
     user_id = user["user_id"]
 
-    # Prototype fallback: simulated activation
-    if not CASHFREE_APP_ID or not CASHFREE_SECRET or "YOUR_CASHFREE" in CASHFREE_APP_ID or order_id.startswith("sim_"):
+    # Orders are scoped to the authenticated account; this also prevents cross-user verification.
+    if not order_id.startswith(f"a_jent_{user_id}_"):
+        return jsonify({"error": "Order does not belong to the authenticated user."}), 403
+
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
+    )
+    if not credentials_configured:
+        if not _simulation_enabled():
+            return jsonify({"error": "Payment gateway is not configured."}), 503
         _activate_subscription(
             email=customer_email,
             name=customer_name,
