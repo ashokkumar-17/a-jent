@@ -1,5 +1,5 @@
 
-import os, json, logging
+import os, json, logging, hashlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -53,6 +53,16 @@ def init_db(uri: str = None) -> bool:
 def is_mongodb_connected() -> bool:
     return _connected and _db is not None
 
+
+def _user_scoped_json_path(base_path: Path, user_id: str = None) -> Path:
+    """Return an isolated JSON file for each non-default user in development mode."""
+    uid = str(user_id or DEFAULT_USER_ID)
+    if uid == DEFAULT_USER_ID:
+        return base_path
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:20]
+    return base_path.with_name(f"{base_path.stem}.{digest}{base_path.suffix}")
+
+
 def _setup_indexes():
     if not _connected or _db is None:
         return
@@ -88,9 +98,10 @@ def load_seen(user_id: str = None) -> dict:
             return seen_dict
         except Exception as e:
             log.warning(f'[DB] MongoDB load_seen failed: {e}')
-    if SEEN_JOBS_FILE.exists():
+    scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(SEEN_JOBS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, list):
                 return {jid: {'score': 0, 'found_at': ''} for jid in data}
@@ -133,7 +144,8 @@ def save_seen(seen_dict: dict, user_id: str = None):
         except Exception as e:
             log.warning(f'[DB] MongoDB save_seen error: {e}')
     try:
-        with open(SEEN_JOBS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(seen_dict, f, indent=2)
     except Exception as e:
         log.warning(f'[DB] Save seen_jobs.json error: {e}')
@@ -164,9 +176,10 @@ def load_applied(user_id: str = None) -> dict:
             return applied
         except Exception as e:
             log.warning(f'[DB] MongoDB load_applied failed: {e}')
-    if APPLIED_JOBS_FILE.exists():
+    scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(APPLIED_JOBS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return {}
@@ -202,7 +215,8 @@ def save_applied(data: dict, user_id: str = None):
         except Exception as e:
             log.warning(f'[DB] MongoDB save_applied error: {e}')
     try:
-        with open(APPLIED_JOBS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
     except Exception as e:
         log.warning(f'[DB] Save applied_jobs.json error: {e}')
