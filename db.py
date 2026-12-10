@@ -560,6 +560,9 @@ def get_all_subscribers() -> list:
         expires_at_str = user.get('subscription_expires_at')
         # Missing or malformed expiry must never grant access.
         if not expires_at_str:
+            # The explicitly free notification-only signup is not a paid search entitlement.
+            if status == 'active' and user.get('plan') == 'notify':
+                active_users.append(user)
             continue
         try:
             expires_at = datetime.fromisoformat(expires_at_str)
