@@ -508,7 +508,7 @@ def api_jobs():
 def api_stats():
     uid = _get_current_user_id()
     seen = load_seen(user_id=uid)
-    cycles = load_cycle_stats()
+    cycles = db.load_cycle_stats(user_id=uid)
 
     total_seen = len(seen)
     total_matches = sum(
