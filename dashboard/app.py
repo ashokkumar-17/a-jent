@@ -1178,6 +1178,12 @@ def _sync_primary_resume_to_base_dir(primary_resume: dict):
         app.logger.warning(f"Could not copy primary resume to base dir: {e}")
 
 
+def _resume_storage_dir(user_id: str) -> Path:
+    """Derive a non-user-controlled private directory name for resume storage."""
+    digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:24]
+    return BASE_DIR / "uploads" / "resumes" / digest
+
+
 def _ensure_user_resumes(user: dict) -> list:
     """Ensure user has a 'resumes' list and a primary resume. Backfills existing resume if needed."""
     if not user:
@@ -1192,7 +1198,7 @@ def _ensure_user_resumes(user: dict) -> list:
         fn = user.get("resume_filename") or "resume.pdf"
         # Resolve legacy files only inside this account's private upload directory.
         uid = str(user.get("user_id") or "")
-        fpath = BASE_DIR / "uploads" / "resumes" / uid / fn
+        fpath = _resume_storage_dir(uid) / fn
         size_bytes = fpath.stat().st_size if fpath.is_file() else len((user.get("resume_text") or "").encode("utf-8"))
         res_id = f"res_{uuid.uuid4().hex[:8]}"
         initial_entry = {
@@ -1299,7 +1305,7 @@ def api_upload_resume():
         return jsonify({"error": "Authentication required"}), 401
 
     res_id = f"res_{uuid.uuid4().hex[:8]}"
-    user_resumes_dir = BASE_DIR / "uploads" / "resumes" / uid
+    user_resumes_dir = _resume_storage_dir(uid)
     user_resumes_dir.mkdir(parents=True, exist_ok=True)
 
     saved_file_path = user_resumes_dir / f"{res_id}_{orig_filename}"
