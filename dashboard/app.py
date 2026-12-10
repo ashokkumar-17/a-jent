@@ -14,6 +14,7 @@ import sys
 import os
 import hmac
 import hashlib
+import base64
 import uuid
 import calendar
 import time
@@ -36,7 +37,8 @@ APPLIED_JOBS_FILE = BASE_DIR / "applied_jobs.json"
 SUBSCRIPTIONS_FILE = BASE_DIR / "subscriptions.json"
 DASHBOARD_DIR = Path(os.path.dirname(os.path.abspath(__file__)))
 
-ALLOWED_RESUME_EXTS = {".pdf", ".docx", ".doc"}
+ALLOWED_RESUME_EXTS = {".pdf", ".docx"}
+MAX_RESUME_UPLOAD_BYTES = 5 * 1024 * 1024
 
 # ── Cashfree / Subscription config ───────────────────────────────────────────
 def _load_yaml_cfg() -> dict:
@@ -60,6 +62,11 @@ CASHFREE_SECRET     = _gcfg("cashfree_secret_key", "")
 CASHFREE_ENV        = _gcfg("cashfree_env", "test")   # "test" or "prod"
 SUBSCRIPTION_AMT    = int(_gcfg("subscription_amount", 75))
 SUBSCRIPTION_REQ    = str(_gcfg("subscription_required", "true")).lower() == "true"
+SIMULATED_PAYMENTS_ENABLED = str(_gcfg("allow_simulated_payments", "false")).lower() == "true"
+
+def _simulation_enabled() -> bool:
+    """Simulated payments are development-only and must be explicitly enabled."""
+    return SIMULATED_PAYMENTS_ENABLED and not IS_PRODUCTION and str(CASHFREE_ENV).lower() != "prod"
 
 # Cashfree base URLs
 _CF_BASE = (
@@ -74,6 +81,7 @@ _CF_JS = (
 )
 
 app = Flask(__name__, static_folder=str(DASHBOARD_DIR), static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = MAX_RESUME_UPLOAD_BYTES
 
 # ── Session & Security Configuration ──────────────────────────────────────────
 def _get_secret_key() -> str:
@@ -153,11 +161,9 @@ app.config.update(
 )
 
 if RATELIMIT_STORAGE_URI.startswith("memory://") and IS_PRODUCTION:
-    import logging
-    logging.getLogger("werkzeug").warning(
-        "[SECURITY WARNING] Rate limiter is using memory:// storage backend in production. "
-        "For multi-worker deployments (e.g. Gunicorn/uWSGI), configure RATELIMIT_STORAGE_URI "
-        "with a shared backend like Redis (e.g., redis://localhost:6379/0)."
+    raise RuntimeError(
+        "A shared rate-limit backend is required in production. "
+        "Configure RATELIMIT_STORAGE_URI with Redis before starting the application."
     )
 
 limiter = Limiter(
@@ -276,22 +282,6 @@ def tail_log(n: int = 200) -> list:
         return [l.rstrip() for l in lines[-n:]]
     except Exception:
         return []
-
-
-def find_resume():
-    """Return info about the current resume file, or None."""
-    for ext in ALLOWED_RESUME_EXTS:
-        path = BASE_DIR / f"resume{ext}"
-        if path.exists():
-            stat = path.stat()
-            return {
-                "filename": path.name,
-                "size_bytes": stat.st_size,
-                "size_kb": round(stat.st_size / 1024, 1),
-                "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
-                "path": str(path),
-            }
-    return None
 
 
 # -- Subscription helpers ------------------------------------------------------
@@ -437,8 +427,8 @@ def api_auth_register():
     
     if not email or "@" not in email:
         return jsonify({"error": "Valid email address required"}), 400
-    if not password or len(password) < 4:
-        return jsonify({"error": "Password must be at least 4 characters"}), 400
+    if not password or len(password) < 12:
+        return jsonify({"error": "Password must be at least 12 characters"}), 400
 
     user = db.create_user(email, password, name)
     if not user:
@@ -648,13 +638,10 @@ def api_subscribe_email():
 
 @app.route("/api/health")
 def api_health():
+    # Keep unauthenticated health checks intentionally non-diagnostic.
     return jsonify({
         "status": "ok",
-        "dashboard_version": "4.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "seen_jobs_exists": SEEN_JOBS_FILE.exists(),
-        "log_exists": LOG_FILE.exists(),
-        "mongodb_connected": db.is_mongodb_connected(),
     })
 
 
@@ -745,9 +732,18 @@ def api_create_order():
 
     order_id = f"a_jent_{user_id}_{uuid.uuid4().hex[:6]}"
 
-    # Prototype Activation:
-    # If Cashfree credentials are missing, placeholder, or simulation requested, provide seamless activation
-    if not CASHFREE_APP_ID or not CASHFREE_SECRET or "YOUR_CASHFREE" in CASHFREE_APP_ID or body.get("simulate"):
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
+    )
+    simulation_requested = bool(body.get("simulate"))
+
+    if simulation_requested and not _simulation_enabled():
+        return jsonify({"error": "Simulated payments are disabled."}), 403
+    if not credentials_configured and not _simulation_enabled():
+        return jsonify({"error": "Payment gateway is not configured."}), 503
+    if simulation_requested or not credentials_configured:
         _activate_subscription(
             email=customer_email,
             name=customer_name,
@@ -760,7 +756,7 @@ def api_create_order():
         return jsonify({
             "success": True,
             "simulated": True,
-            "message": f"Personalized subscription activated for {customer_email}!",
+            "message": f"Development-mode subscription activated for {customer_email}.",
             "order_id": order_id,
             "plan": req_plan,
         })
@@ -814,10 +810,14 @@ def api_create_order():
 def api_payment_success():
     """Cashfree redirects here after payment. Verify and activate subscription."""
     order_id = (request.args.get("order_id") or "").strip()
-    email    = (request.args.get("email") or "").strip().lower()
 
     activated = False
-    if order_id and CASHFREE_APP_ID and "YOUR_CASHFREE" not in CASHFREE_APP_ID:
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
+    )
+    if order_id and credentials_configured:
         try:
             if order_id.replace("_", "").replace("-", "").isalnum() and len(order_id) <= 100:
                 resp = _requests.get(
@@ -828,16 +828,29 @@ def api_payment_success():
                 resp.raise_for_status()
                 order_data = resp.json()
                 status = order_data.get("order_status", "")
-                if status == "PAID":
+                customer = order_data.get("customer_details") or {}
+                customer_email = (customer.get("customer_email") or "").strip().lower()
+                account = db.load_users().get(customer_email, {})
+                expected_customer_id = f"a_jent_{account.get('user_id', '')}"
+                amount_matches = float(order_data.get("order_amount", 0)) == float(SUBSCRIPTION_AMT)
+                currency_matches = order_data.get("order_currency") == "INR"
+                if (
+                    status == "PAID"
+                    and account
+                    and customer.get("customer_id") == expected_customer_id
+                    and order_id.startswith(f"a_jent_{account.get('user_id', '')}_")
+                    and amount_matches
+                    and currency_matches
+                ):
                     payments = order_data.get("order_payment_details", {})
                     payment_id = str(payments.get("payment_id", order_id))
-                    customer = order_data.get("customer_details", {})
                     _activate_subscription(
-                        email=email or customer.get("customer_email", ""),
+                        email=customer_email,
                         name=customer.get("customer_name", ""),
                         order_id=order_id,
                         payment_id=payment_id,
                         amount=SUBSCRIPTION_AMT,
+                        user_id=account.get("user_id"),
                     )
                     activated = True
         except Exception as e:
@@ -873,8 +886,18 @@ def api_verify_payment():
     customer_name = (user.get("name") or "").strip() or customer_email.split("@")[0]
     user_id = user["user_id"]
 
-    # Prototype fallback: simulated activation
-    if not CASHFREE_APP_ID or not CASHFREE_SECRET or "YOUR_CASHFREE" in CASHFREE_APP_ID or order_id.startswith("sim_"):
+    # Orders are scoped to the authenticated account; this also prevents cross-user verification.
+    if not order_id.startswith(f"a_jent_{user_id}_"):
+        return jsonify({"error": "Order does not belong to the authenticated user."}), 403
+
+    credentials_configured = bool(
+        CASHFREE_APP_ID and CASHFREE_SECRET
+        and "YOUR_CASHFREE" not in CASHFREE_APP_ID
+        and "YOUR_CASHFREE" not in CASHFREE_SECRET
+    )
+    if not credentials_configured:
+        if not _simulation_enabled():
+            return jsonify({"error": "Payment gateway is not configured."}), 503
         _activate_subscription(
             email=customer_email,
             name=customer_name,
@@ -896,6 +919,15 @@ def api_verify_payment():
         status = order_data.get("order_status", "")
 
         if status == "PAID":
+            order_customer = order_data.get("customer_details") or {}
+            amount_matches = float(order_data.get("order_amount", 0)) == float(SUBSCRIPTION_AMT)
+            if (
+                order_customer.get("customer_email", "").strip().lower() != customer_email
+                or order_customer.get("customer_id") != f"a_jent_{user_id}"
+                or order_data.get("order_currency") != "INR"
+                or not amount_matches
+            ):
+                return jsonify({"error": "Payment order does not match this account or subscription amount."}), 400
             payments = order_data.get("order_payment_details", {})
             payment_id = str(payments.get("payment_id", order_id))
             _activate_subscription(
@@ -914,30 +946,78 @@ def api_verify_payment():
         return jsonify({"error": "Payment verification failed. Please try again later."}), 502
 
 
+def _verify_cashfree_webhook_signature(raw_body: bytes, signature: str, timestamp: str, secret: str) -> bool:
+    """Verify Cashfree HMAC-SHA256 over timestamp + raw request body."""
+    if not raw_body or not signature or not timestamp or not secret:
+        return False
+    try:
+        signed_payload = timestamp.encode("latin-1") + raw_body
+        expected = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).digest()
+        ).decode("ascii")
+        return hmac.compare_digest(expected, signature)
+    except (UnicodeEncodeError, ValueError, TypeError):
+        return False
+
 @app.route("/api/payment-webhook", methods=["POST"])
 @csrf.exempt
 def api_payment_webhook():
     """Cashfree server-to-server payment notification. Handles payloads safely."""
+    raw_body = request.get_data(cache=True)
+    signature = request.headers.get("x-webhook-signature", "")
+    timestamp = request.headers.get("x-webhook-timestamp", "")
+    if not _verify_cashfree_webhook_signature(raw_body, signature, timestamp, CASHFREE_SECRET):
+        return jsonify({"status": "error", "message": "Invalid webhook signature"}), 401
+    # Cashfree timestamps are Unix milliseconds. Reject stale/future signed payloads
+    # so a captured webhook cannot be replayed indefinitely.
     try:
-        data = request.get_json(silent=True) or {}
+        timestamp_ms = int(timestamp)
+        event_time = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - event_time).total_seconds()
+        if age_seconds < -60 or age_seconds > 300:
+            return jsonify({"status": "error", "message": "Webhook timestamp outside allowed window"}), 401
+    except (TypeError, ValueError, OverflowError, OSError):
+        return jsonify({"status": "error", "message": "Invalid webhook timestamp"}), 401
+
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
         if not isinstance(data, dict):
             return jsonify({"status": "error", "message": "Invalid payload format"}), 400
 
-        order = data.get("data", {}).get("order", {})
-        payment = data.get("data", {}).get("payment", {})
+        event_data = data.get("data", {})
+        if not isinstance(event_data, dict):
+            return jsonify({"status": "error", "message": "Invalid payload format"}), 400
+        order = event_data.get("order") or {}
+        payment = event_data.get("payment") or {}
+        customer = event_data.get("customer_details") or {}
+        if not all(isinstance(value, dict) for value in (order, payment, customer)):
+            return jsonify({"status": "error", "message": "Invalid payment event"}), 400
         if payment.get("payment_status") == "SUCCESS":
-            order_id   = str(order.get("order_id", ""))
+            order_id = str(order.get("order_id", ""))
             payment_id = str(payment.get("cf_payment_id", order_id))
-            customer   = data.get("data", {}).get("customer_details", {})
-            customer_email = customer.get("customer_email", "").strip().lower()
-            if customer_email:
-                _activate_subscription(
-                    email=customer_email,
-                    name=customer.get("customer_name", ""),
-                    order_id=order_id,
-                    payment_id=payment_id,
-                    amount=SUBSCRIPTION_AMT,
-                )
+            customer_email = (customer.get("customer_email") or "").strip().lower()
+            account = db.load_users().get(customer_email, {})
+            expected_customer_id = f"a_jent_{account.get('user_id', '')}"
+            try:
+                amount_matches = float(order.get("order_amount", 0)) == float(SUBSCRIPTION_AMT)
+            except (TypeError, ValueError):
+                amount_matches = False
+            if (
+                not account
+                or customer.get("customer_id") != expected_customer_id
+                or not order_id.startswith(f"a_jent_{account.get('user_id', '')}_")
+                or not amount_matches
+                or order.get("order_currency") != "INR"
+            ):
+                return jsonify({"status": "error", "message": "Payment order validation failed"}), 400
+            _activate_subscription(
+                email=customer_email,
+                name=customer.get("customer_name", ""),
+                order_id=order_id,
+                payment_id=payment_id,
+                amount=SUBSCRIPTION_AMT,
+                user_id=account.get("user_id"),
+            )
     except Exception as e:
         import logging
         logging.getLogger("dashboard").warning("[Payment] Webhook processing exception: %s", type(e).__name__)
@@ -974,11 +1054,12 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
                 break
 
     if existing_sub:
-        # Idempotent update
+        # A duplicate delivery must not extend an existing entitlement.
         existing_sub["status"] = "active"
         existing_sub["plan"] = plan_clean
         existing_sub["amount"] = amount
         existing_sub["payment_id"] = payment_id or existing_sub.get("payment_id")
+        existing_sub.setdefault("subscribed_at", now.isoformat())
         existing_sub["updated_at"] = now.isoformat()
     else:
         # Supersede old active subscriptions for this email
@@ -1003,6 +1084,15 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
     users = db.load_users()
     existing = users.get(email_clean, {})
     uid = user_id or existing.get("user_id") or db.generate_user_id()
+    # Replayed order IDs retain the original paid-through date.
+    original_subscription_time = now
+    if existing_sub:
+        try:
+            original_subscription_time = datetime.fromisoformat(existing_sub.get("subscribed_at", now.isoformat()))
+            if original_subscription_time.tzinfo is None:
+                original_subscription_time = original_subscription_time.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            original_subscription_time = now
     user_doc = {
         **existing,
         "user_id": uid,
@@ -1010,8 +1100,8 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
         "name": name or existing.get("name") or email_clean.split("@")[0],
         "subscription_status": "active",
         "plan": plan_clean,
-        "subscribed_at": now.isoformat(),
-        "subscription_expires_at": (now + timedelta(days=duration_days)).isoformat(),
+        "subscribed_at": original_subscription_time.isoformat(),
+        "subscription_expires_at": (original_subscription_time + timedelta(days=duration_days)).isoformat(),
         "order_id": order_id,
         "payment_id": payment_id,
     }
@@ -1042,29 +1132,10 @@ def _extract_resume_text(path) -> str:
     return ""
 
 
-def _sync_primary_resume_to_base_dir(primary_resume: dict):
-    """Ensure the primary resume file is placed at BASE_DIR / resume{ext} for system-wide fallback and auto-apply."""
-    if not primary_resume:
-        return
-    file_path = primary_resume.get("file_path")
-    if not file_path or not os.path.exists(file_path):
-        return
-    ext = Path(file_path).suffix.lower()
-    if ext not in ALLOWED_RESUME_EXTS:
-        ext = ".pdf"
-    for old_ext in ALLOWED_RESUME_EXTS:
-        old_p = BASE_DIR / f"resume{old_ext}"
-        if old_p.exists():
-            try:
-                old_p.unlink()
-            except Exception:
-                pass
-    dest_p = BASE_DIR / f"resume{ext}"
-    try:
-        import shutil
-        shutil.copyfile(file_path, str(dest_p))
-    except Exception as e:
-        app.logger.warning(f"Could not copy primary resume to base dir: {e}")
+def _resume_storage_dir(user_id: str) -> Path:
+    """Derive a non-user-controlled private directory name for resume storage."""
+    digest = hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()[:24]
+    return BASE_DIR / "uploads" / "resumes" / digest
 
 
 def _ensure_user_resumes(user: dict) -> list:
@@ -1079,15 +1150,10 @@ def _ensure_user_resumes(user: dict) -> list:
     # Backward compatibility: if user has existing resume_text or resume_filename but empty resumes
     if not resumes and (user.get("resume_text") or user.get("resume_filename")):
         fn = user.get("resume_filename") or "resume.pdf"
-        fpath = BASE_DIR / fn
-        if not fpath.exists():
-            for ext in ALLOWED_RESUME_EXTS:
-                candidate = BASE_DIR / f"resume{ext}"
-                if candidate.exists():
-                    fpath = candidate
-                    fn = candidate.name
-                    break
-        size_bytes = fpath.stat().st_size if fpath.exists() else len((user.get("resume_text") or "").encode("utf-8"))
+        # Resolve legacy files only inside this account's private upload directory.
+        uid = str(user.get("user_id") or "")
+        fpath = _resume_storage_dir(uid) / fn
+        size_bytes = fpath.stat().st_size if fpath.is_file() else len((user.get("resume_text") or "").encode("utf-8"))
         res_id = f"res_{uuid.uuid4().hex[:8]}"
         initial_entry = {
             "id": res_id,
@@ -1182,6 +1248,10 @@ def api_upload_resume():
     ext = Path(orig_filename).suffix.lower()
     if ext not in ALLOWED_RESUME_EXTS:
         return jsonify({"error": f"Unsupported file type '{ext}'. Use PDF or DOCX."}), 400
+    header = f.stream.read(8)
+    f.stream.seek(0)
+    if (ext == ".pdf" and not header.startswith(b"%PDF-")) or (ext == ".docx" and not header.startswith(b"PK\x03\x04")):
+        return jsonify({"error": "File content does not match the selected PDF/DOCX type."}), 400
 
     uid = _get_current_user_id()
     user = _find_session_user()
@@ -1189,7 +1259,7 @@ def api_upload_resume():
         return jsonify({"error": "Authentication required"}), 401
 
     res_id = f"res_{uuid.uuid4().hex[:8]}"
-    user_resumes_dir = BASE_DIR / "uploads" / "resumes" / uid
+    user_resumes_dir = _resume_storage_dir(uid)
     user_resumes_dir.mkdir(parents=True, exist_ok=True)
 
     saved_file_path = user_resumes_dir / f"{res_id}_{orig_filename}"
@@ -1223,9 +1293,7 @@ def api_upload_resume():
     user["resume_text"] = resume_text
     user["resume_updated_at"] = new_resume["uploaded_at"]
 
-    # Sync to BASE_DIR / resume{ext} for system-wide fallbacks and auto-apply
-    _sync_primary_resume_to_base_dir(new_resume)
-
+    # Keep each resume inside its account-private upload directory.
     db.save_user(user)
 
     # Log to agent.log
@@ -1287,7 +1355,6 @@ def api_set_primary_resume():
     user["resume_text"] = target.get("resume_text", "")
     user["resume_updated_at"] = datetime.now(timezone.utc).isoformat()
 
-    _sync_primary_resume_to_base_dir(target)
     db.save_user(user)
 
     log_msg = f"[Primary Resume] Switched primary resume to '{target['filename']}' for {user.get('email')}. Agent will use this resume as source of truth for all matching & actions."
@@ -1330,11 +1397,14 @@ def api_delete_resume():
     user["resumes"] = [r for r in resumes if r.get("id") != target_id]
 
     fp = target.get("file_path")
-    if fp and os.path.exists(fp):
+    private_dir = _resume_storage_dir(str(user.get("user_id") or "")).resolve()
+    if fp:
         try:
-            os.remove(fp)
-        except Exception:
-            pass
+            candidate = Path(fp).resolve()
+            if candidate.is_relative_to(private_dir) and candidate.is_file():
+                candidate.unlink()
+        except (OSError, ValueError):
+            app.logger.warning("[Resume] Could not safely remove resume file for user %s", user.get("user_id"))
 
     if was_primary:
         if user["resumes"]:
@@ -1344,18 +1414,11 @@ def api_delete_resume():
             user["resume_filename"] = new_primary["filename"]
             user["resume_text"] = new_primary.get("resume_text", "")
             user["resume_updated_at"] = datetime.now(timezone.utc).isoformat()
-            _sync_primary_resume_to_base_dir(new_primary)
         else:
             user["primary_resume_id"] = None
             user["resume_filename"] = None
             user["resume_text"] = ""
-            for ext in ALLOWED_RESUME_EXTS:
-                old_p = BASE_DIR / f"resume{ext}"
-                if old_p.exists():
-                    try:
-                        old_p.unlink()
-                    except Exception:
-                        pass
+            # Do not delete a process-wide resume file: it may belong to another account.
 
     db.save_user(user)
 
@@ -1408,12 +1471,37 @@ def _user_has_resume(user: dict) -> bool:
     return bool(user.get("resume_text"))
 
 
+def _user_has_active_subscription(user: dict) -> bool:
+    """Fail closed unless this account has a valid, unexpired entitlement."""
+    if not SUBSCRIPTION_REQ:
+        return True
+    if not isinstance(user, dict) or user.get("subscription_status") not in ("active", "trial", "dev"):
+        return False
+    expires_at = user.get("subscription_expires_at")
+    if not expires_at:
+        return False
+    try:
+        expiry = datetime.fromisoformat(expires_at)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return expiry > datetime.now(timezone.utc)
+    except (TypeError, ValueError):
+        return False
+
+
 @app.route("/api/start-search", methods=["POST"])
 @require_auth
 def api_start_search():
     user = get_current_user()
     if not user:
         return jsonify({"error": "Authentication required. Please log in."}), 401
+
+    if not _user_has_active_subscription(user):
+        return jsonify({
+            "success": False,
+            "status": "subscription_required",
+            "message": "An active subscription is required to start a job search.",
+        }), 402
 
     if not _user_has_resume(user):
         return jsonify({

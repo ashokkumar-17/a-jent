@@ -14,6 +14,7 @@ Covers:
 import sys
 import json
 import unittest
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock
 from pathlib import Path
 
@@ -71,6 +72,18 @@ class TestDashboardSearchTrigger(unittest.TestCase):
         self.assertEqual(res.status_code, 401)
         data = res.get_json()
         self.assertIn("error", data)
+
+    def test_expired_subscription_cannot_start_search(self):
+        """An expired account is denied before resume checks or search dispatch."""
+        from datetime import datetime, timezone, timedelta
+        self.user["subscription_status"] = "expired"
+        self.user["subscription_expires_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        db.save_user(self.user)
+        self._login()
+        with patch("dashboard.app.SUBSCRIPTION_REQ", True):
+            response = self.client.post("/api/start-search")
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.get_json().get("status"), "subscription_required")
 
     def test_user_without_resume_receives_error(self):
         """Authenticated user without any uploaded resume receives 400 error."""
@@ -165,6 +178,8 @@ class TestDashboardSearchTrigger(unittest.TestCase):
             "email": "test99@example.com",
             "resume_text": "Junior Python developer experienced in Django, Flask, PostgreSQL.",
             "resumes": [],
+            "subscription_status": "trial",
+            "subscription_expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
         }
 
         # Dry run search with mock pre-fetched jobs

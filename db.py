@@ -1,5 +1,5 @@
 
-import os, json, logging
+import os, json, logging, hashlib
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -18,6 +18,14 @@ _client = None
 _db = None
 _connected = False
 
+def _is_production() -> bool:
+    return (
+        os.environ.get("FLASK_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or str(os.environ.get("PRODUCTION", "false")).lower() == "true"
+    )
+
+
 def init_db(uri: str = None) -> bool:
     global _client, _db, _connected
     target_uri = uri or os.environ.get('MONGODB_URI') or MONGODB_URI
@@ -34,14 +42,26 @@ def init_db(uri: str = None) -> bool:
         _setup_indexes()
         return True
     except Exception as e:
-        log.info(f'[DB] MongoDB not connected ({e}). Using JSON file fallback.')
         _client = None
         _db = None
         _connected = False
+        if _is_production():
+            raise RuntimeError("MongoDB is required in production; refusing unsafe JSON fallback.") from e
+        log.info(f'[DB] MongoDB not connected ({type(e).__name__}). Using development JSON fallback.')
         return False
 
 def is_mongodb_connected() -> bool:
     return _connected and _db is not None
+
+
+def _user_scoped_json_path(base_path: Path, user_id: str = None) -> Path:
+    """Return an isolated JSON file for each non-default user in development mode."""
+    uid = str(user_id or DEFAULT_USER_ID)
+    if uid == DEFAULT_USER_ID:
+        return base_path
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:20]
+    return base_path.with_name(f"{base_path.stem}.{digest}{base_path.suffix}")
+
 
 def _setup_indexes():
     if not _connected or _db is None:
@@ -78,9 +98,10 @@ def load_seen(user_id: str = None) -> dict:
             return seen_dict
         except Exception as e:
             log.warning(f'[DB] MongoDB load_seen failed: {e}')
-    if SEEN_JOBS_FILE.exists():
+    scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(SEEN_JOBS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             if isinstance(data, list):
                 return {jid: {'score': 0, 'found_at': ''} for jid in data}
@@ -123,7 +144,8 @@ def save_seen(seen_dict: dict, user_id: str = None):
         except Exception as e:
             log.warning(f'[DB] MongoDB save_seen error: {e}')
     try:
-        with open(SEEN_JOBS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(SEEN_JOBS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(seen_dict, f, indent=2)
     except Exception as e:
         log.warning(f'[DB] Save seen_jobs.json error: {e}')
@@ -154,9 +176,10 @@ def load_applied(user_id: str = None) -> dict:
             return applied
         except Exception as e:
             log.warning(f'[DB] MongoDB load_applied failed: {e}')
-    if APPLIED_JOBS_FILE.exists():
+    scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(APPLIED_JOBS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return {}
@@ -192,7 +215,8 @@ def save_applied(data: dict, user_id: str = None):
         except Exception as e:
             log.warning(f'[DB] MongoDB save_applied error: {e}')
     try:
-        with open(APPLIED_JOBS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(APPLIED_JOBS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
     except Exception as e:
         log.warning(f'[DB] Save applied_jobs.json error: {e}')
@@ -276,7 +300,7 @@ def save_cycle_stats(stats: list):
         try:
             if stats:
                 latest = stats[-1]
-                _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'': latest}, upsert=True)
+                _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'$set': latest}, upsert=True)
         except Exception as e:
             log.warning(f'[DB] MongoDB save_cycle_stats error: {e}')
     LOG_DIR.mkdir(exist_ok=True)
@@ -307,7 +331,7 @@ def save_raw_jobs(jobs_list: list):
                 'posted_at': j.get('posted_at', ''),
                 'last_scraped_at': now_iso,
             }
-            ops.append(pymongo.UpdateOne({'id': j['id']}, {'': doc}, upsert=True))
+            ops.append(pymongo.UpdateOne({'id': j['id']}, {'$set': doc}, upsert=True))
         if ops:
             _db.jobs.bulk_write(ops)
     except Exception as e:
@@ -527,32 +551,33 @@ def authenticate_user(email: str, password: str) -> dict | None:
     return user
 
 def get_all_subscribers() -> list:
-    """Return all users with active subscriptions or active trial profiles."""
+    """Return only individually entitled users with a valid, unexpired entitlement."""
     users = load_users()
     active_users = []
     now = datetime.now(timezone.utc)
-    for email, u in users.items():
-        status = u.get('subscription_status')
-        expires_at_str = u.get('subscription_expires_at')
-        if expires_at_str:
-            try:
-                exp = datetime.fromisoformat(expires_at_str)
-                if now > exp:
-                    u['subscription_status'] = 'expired'
-                    save_user(u)
-                    status = 'expired'
-            except Exception:
-                pass
+    for email, user in users.items():
+        status = user.get('subscription_status')
+        expires_at_str = user.get('subscription_expires_at')
+        # Missing or malformed expiry must never grant access.
+        if not expires_at_str:
+            # The explicitly free notification-only signup is not a paid search entitlement.
+            if status == 'active' and user.get('plan') == 'notify':
+                active_users.append(user)
+            continue
+        try:
+            expires_at = datetime.fromisoformat(expires_at_str)
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            log.warning("[Subscription] Ignoring user with invalid expiry: %s", email)
+            continue
+        if expires_at <= now:
+            if status in ('active', 'trial', 'dev'):
+                user['subscription_status'] = 'expired'
+                save_user(user)
+            continue
         if status in ('active', 'trial', 'dev'):
-            active_users.append(u)
-    if not active_users:
-        # Fallback to default user if no users registered yet
-        return [{
-            'user_id': DEFAULT_USER_ID,
-            'email': 'default@a-jent.ai',
-            'name': 'Default User',
-            'subscription_status': 'active',
-            'plan': 'default'
-        }]
+            active_users.append(user)
+    # Never manufacture a default subscriber: no valid accounts means no work.
     return active_users
 

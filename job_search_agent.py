@@ -189,47 +189,30 @@ SYNONYM_MAP = job_matcher.SYNONYM_MAP
 # -----------------------------------------------------------------------
 # SUBSCRIPTION GATE
 # -----------------------------------------------------------------------
-def check_subscription() -> bool:
-    """
-    Returns True if an active subscription is found in subscriptions.json,
-    or if SUBSCRIPTION_REQUIRED is False (dev bypass).
-    Logs a clear warning if subscription is missing/expired.
-    """
+def check_subscription(user: dict | str = None) -> bool:
+    """Check one account's entitlement; never let another subscriber unlock it."""
     if not SUBSCRIPTION_REQUIRED:
         return True
-    if not SUBSCRIPTIONS_FILE.exists():
-        log.warning(
-            "[Subscription] No subscription found. "
-            "Visit http://localhost:8765 → 💳 Subscription tab to subscribe for ₹75/month. "
-            "Notifications are paused until an active subscription exists."
+    if isinstance(user, str):
+        users = db.load_users()
+        user = next(
+            (record for email, record in users.items()
+             if record.get("user_id") == user or email == user),
+            None,
         )
+    if not isinstance(user, dict):
+        return False
+    if user.get("subscription_status") not in ("active", "trial", "dev"):
+        return False
+    expiry_text = user.get("subscription_expires_at")
+    if not expiry_text:
         return False
     try:
-        with open(SUBSCRIPTIONS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        from datetime import timedelta
-        now = datetime.now(timezone.utc)
-        for sub in reversed(data.get("subscribers", [])):
-            if sub.get("status") != "active":
-                continue
-            try:
-                sub_date = datetime.fromisoformat(sub["subscribed_at"])
-                if now - sub_date <= timedelta(days=31):
-                    log.info(
-                        f"[Subscription] Active — {sub.get('email', '')} "
-                        f"(subscribed {sub_date.strftime('%Y-%m-%d')})"
-                    )
-                    return True
-            except Exception:
-                return True  # date parse failure → treat as valid
-        # All records expired
-        log.warning(
-            "[Subscription] Subscription expired. "
-            "Visit http://localhost:8765 → 💳 Subscription tab to renew for ₹75/month."
-        )
-        return False
-    except Exception as e:
-        log.warning(f"[Subscription] Could not read subscriptions.json: {e}")
+        expiry = datetime.fromisoformat(expiry_text)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return expiry > datetime.now(timezone.utc)
+    except (TypeError, ValueError):
         return False
 
 
@@ -470,9 +453,14 @@ def evaluate_jobs_for_user(
         if r.get("is_primary"):
             primary_resume_text = r.get("resume_text")
             break
-    user_resume = primary_resume_text or sub.get("resume_text") or (global_resume_text if global_resume_text is not None else get_resume_text())
+    # Never use a process-wide resume as a fallback for another account.
+    user_resume = primary_resume_text or sub.get("resume_text") or ""
     primary_name = sub.get("resume_filename") or "primary resume"
-    ranked = rank_by_similarity(user_resume, loc_ok)
+    if not user_resume.strip():
+        log.warning("  [%s] Skipping matching: this account has no readable personal resume.", u_email)
+        ranked = []
+    else:
+        ranked = rank_by_similarity(user_resume, loc_ok)
 
     log.info(
         f"  [{u_email}] Source of truth: {primary_name} -> {len(unseen)} unseen -> {len(level_ok)} pass level -> "
@@ -552,6 +540,17 @@ def run_search_for_user(
         sub = next((u for u in users.values() if (uid and u.get("user_id") == uid) or (email and u.get("email") == email)), user)
 
     is_dry_run = _DRY_RUN if dry_run is None else dry_run
+    if SUBSCRIPTION_REQUIRED and not is_dry_run:
+        expiry_text = sub.get("subscription_expires_at")
+        try:
+            expiry = datetime.fromisoformat(expiry_text) if expiry_text else None
+            if expiry and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            expiry = None
+        if sub.get("subscription_status") not in ("active", "trial", "dev") or not expiry or expiry <= datetime.now(timezone.utc):
+            log.warning("[Subscription] Refusing search for unentitled account %s", sub.get("email", ""))
+            return []
     cycle_start = datetime.now(timezone.utc)
     log.info("-" * 60)
     log.info(f"[Manual Trigger] User search start: {cycle_start.isoformat()} for {sub.get('email', '')} ({sub.get('user_id', '')})" + (" [DRY RUN]" if is_dry_run else ""))
@@ -584,8 +583,6 @@ def run_once(target_user_id: str = None):
     log.info("-" * 60)
     log.info(f"Cycle start: {cycle_start.isoformat()}" + (" [DRY RUN]" if _DRY_RUN else ""))
 
-    global_resume_text = get_resume_text()
-
     log.info("Fetching all sources...")
     all_jobs, source_counts = fetch_all_sources()
     log.info(f"Fetched {len(all_jobs)} total listings across {len(source_counts)} sources.")
@@ -603,7 +600,7 @@ def run_once(target_user_id: str = None):
             all_jobs,
             source_counts=source_counts,
             dry_run=_DRY_RUN,
-            global_resume_text=global_resume_text,
+            global_resume_text=None,
         )
         total_matches += len(ranked)
 
