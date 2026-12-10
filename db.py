@@ -31,6 +31,8 @@ def init_db(uri: str = None) -> bool:
     target_uri = uri or os.environ.get('MONGODB_URI') or MONGODB_URI
     if not target_uri or target_uri.strip() == '':
         _connected = False
+        if _is_production():
+            raise RuntimeError("MONGODB_URI is required in production.")
         return False
     try:
         import pymongo
