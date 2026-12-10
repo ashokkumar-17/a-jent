@@ -18,6 +18,14 @@ _client = None
 _db = None
 _connected = False
 
+def _is_production() -> bool:
+    return (
+        os.environ.get("FLASK_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or str(os.environ.get("PRODUCTION", "false")).lower() == "true"
+    )
+
+
 def init_db(uri: str = None) -> bool:
     global _client, _db, _connected
     target_uri = uri or os.environ.get('MONGODB_URI') or MONGODB_URI
@@ -34,10 +42,12 @@ def init_db(uri: str = None) -> bool:
         _setup_indexes()
         return True
     except Exception as e:
-        log.info(f'[DB] MongoDB not connected ({e}). Using JSON file fallback.')
         _client = None
         _db = None
         _connected = False
+        if _is_production():
+            raise RuntimeError("MongoDB is required in production; refusing unsafe JSON fallback.") from e
+        log.info(f'[DB] MongoDB not connected ({type(e).__name__}). Using development JSON fallback.')
         return False
 
 def is_mongodb_connected() -> bool:
@@ -527,32 +537,30 @@ def authenticate_user(email: str, password: str) -> dict | None:
     return user
 
 def get_all_subscribers() -> list:
-    """Return all users with active subscriptions or active trial profiles."""
+    """Return only individually entitled users with a valid, unexpired entitlement."""
     users = load_users()
     active_users = []
     now = datetime.now(timezone.utc)
-    for email, u in users.items():
-        status = u.get('subscription_status')
-        expires_at_str = u.get('subscription_expires_at')
-        if expires_at_str:
-            try:
-                exp = datetime.fromisoformat(expires_at_str)
-                if now > exp:
-                    u['subscription_status'] = 'expired'
-                    save_user(u)
-                    status = 'expired'
-            except Exception:
-                pass
+    for email, user in users.items():
+        status = user.get('subscription_status')
+        expires_at_str = user.get('subscription_expires_at')
+        # Missing or malformed expiry must never grant access.
+        if not expires_at_str:
+            continue
+        try:
+            expires_at = datetime.fromisoformat(expires_at_str)
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            log.warning("[Subscription] Ignoring user with invalid expiry: %s", email)
+            continue
+        if expires_at <= now:
+            if status in ('active', 'trial', 'dev'):
+                user['subscription_status'] = 'expired'
+                save_user(user)
+            continue
         if status in ('active', 'trial', 'dev'):
-            active_users.append(u)
-    if not active_users:
-        # Fallback to default user if no users registered yet
-        return [{
-            'user_id': DEFAULT_USER_ID,
-            'email': 'default@a-jent.ai',
-            'name': 'Default User',
-            'subscription_status': 'active',
-            'plan': 'default'
-        }]
+            active_users.append(user)
+    # Never manufacture a default subscriber: no valid accounts means no work.
     return active_users
 
