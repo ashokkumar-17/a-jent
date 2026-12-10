@@ -345,7 +345,7 @@ def load_cycle_stats(user_id: str = None) -> list:
             stats = []
             for doc in _db.cycle_stats.find({'user_id': uid}, {'_id': 0}).sort('timestamp', 1):
                 stats.append(doc)
-            if stats:
+            if _is_production() or stats:
                 return stats
         except Exception as e:
             _fail_closed_on_db_error("load_cycle_stats", e)
