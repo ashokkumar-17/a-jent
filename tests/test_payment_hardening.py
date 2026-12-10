@@ -176,6 +176,19 @@ class TestPaymentHardening(unittest.TestCase):
         self.assertEqual(response.status_code, 403)
         self.assertNotEqual(db.load_users()[email].get("subscription_status"), "active")
 
+    def test_simulation_disabled_when_cashfree_live_environment_selected(self):
+        """Simulation stays disabled if the Cashfree environment is production/live."""
+        email = "live_env_sim_block@example.com"
+        self._register_and_login(self.client, email)
+        token = self._get_csrf_token(self.client)
+        with patch("dashboard.app.CASHFREE_ENV", "prod"):
+            response = self.client.post(
+                "/api/create-order",
+                data=json.dumps({"plan": "monthly", "simulate": True}),
+                headers={"Content-Type": "application/json", "X-CSRFToken": token},
+            )
+        self.assertEqual(response.status_code, 403)
+        self.assertNotEqual(db.load_users()[email].get("subscription_status"), "active")
     def test_missing_gateway_credentials_fail_closed(self):
         """Missing gateway credentials do not grant free subscriptions by default."""
         email = "missing_gateway@example.com"
