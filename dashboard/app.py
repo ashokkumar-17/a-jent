@@ -1034,11 +1034,15 @@ def _activate_subscription(email, name, order_id, payment_id, amount, user_id=No
     - Validates plan name and calculates duration.
     - Preserves user account state and random user_id.
     """
-    subs = load_subscriptions()
     email_clean = (email or "").strip().lower()
     if not email_clean:
         return None
+    if IS_PRODUCTION and order_id:
+        if not db.claim_payment_order(order_id, email_clean, payment_id, amount, plan):
+            # Duplicate delivery: do not touch expiry or overwrite the current account state.
+            return db.load_users().get(email_clean)
 
+    subs = load_subscriptions()
     now = datetime.now(timezone.utc)
     plan_clean = plan if plan in ALLOWED_SUBSCRIPTION_PLANS else "monthly"
     duration_days = 31 if plan_clean == "monthly" else 7
