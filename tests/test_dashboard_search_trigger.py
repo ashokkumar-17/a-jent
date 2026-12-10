@@ -72,6 +72,17 @@ class TestDashboardSearchTrigger(unittest.TestCase):
         data = res.get_json()
         self.assertIn("error", data)
 
+    def test_expired_subscription_cannot_start_search(self):
+        """An expired account is denied before resume checks or search dispatch."""
+        from datetime import datetime, timezone, timedelta
+        self.user["subscription_status"] = "expired"
+        self.user["subscription_expires_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        db.save_user(self.user)
+        self._login()
+        response = self.client.post("/api/start-search")
+        self.assertEqual(response.status_code, 402)
+        self.assertEqual(response.get_json().get("status"), "subscription_required")
+
     def test_user_without_resume_receives_error(self):
         """Authenticated user without any uploaded resume receives 400 error."""
         self._login()
