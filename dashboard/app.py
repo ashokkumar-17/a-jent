@@ -165,6 +165,16 @@ app.config.update(
     RATELIMIT_REGISTER_IP=os.environ.get("RATELIMIT_REGISTER_IP") or _gcfg("ratelimit_register_ip", "5/hour"),
 )
 
+if IS_PRODUCTION:
+    if not SUBSCRIPTION_REQ:
+        raise RuntimeError("SUBSCRIPTION_REQUIRED must be true in production.")
+    if SIMULATED_PAYMENTS_ENABLED:
+        raise RuntimeError("ALLOW_SIMULATED_PAYMENTS must be false in production.")
+    if not SESSION_COOKIE_SECURE_CFG:
+        raise RuntimeError("SESSION_COOKIE_SECURE must be true in production.")
+    if not app.config["RATELIMIT_ENABLED"]:
+        raise RuntimeError("Rate limiting must be enabled in production.")
+
 if RATELIMIT_STORAGE_URI.startswith("memory://") and IS_PRODUCTION:
     raise RuntimeError(
         "A shared rate-limit backend is required in production. "
