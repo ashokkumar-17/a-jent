@@ -504,7 +504,7 @@ def evaluate_jobs_for_user(
 
     # Save cycle stats
     stats = load_cycle_stats(user_id=uid)
-    stats.append({}
+    stats.append({
         "timestamp": now_iso,
         "total_fetched": len(all_jobs),
         "unseen": len(unseen),
