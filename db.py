@@ -107,7 +107,7 @@ def _setup_indexes():
         _db.jobs.create_index('id', unique=True)
         _db.seen_jobs.create_index([('user_id', 1), ('job_id', 1)], unique=True)
         _db.applied_jobs.create_index([('user_id', 1), ('job_id', 1)], unique=True)
-        _db.cycle_stats.create_index([('user_id', 1), ('timestamp', 1)], unique=True)
+        _db.cycle_stats.create_index([('user_id', 1), ('timestamp', 1)])
         _db.user_profiles.create_index('user_id', unique=True)
         _db.users.create_index('user_id', unique=True, sparse=True)
         _db.payment_orders.create_index('order_id', unique=True)
