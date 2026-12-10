@@ -276,7 +276,7 @@ def save_cycle_stats(stats: list):
         try:
             if stats:
                 latest = stats[-1]
-                _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'': latest}, upsert=True)
+                _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'$set': latest}, upsert=True)
         except Exception as e:
             log.warning(f'[DB] MongoDB save_cycle_stats error: {e}')
     LOG_DIR.mkdir(exist_ok=True)
@@ -307,7 +307,7 @@ def save_raw_jobs(jobs_list: list):
                 'posted_at': j.get('posted_at', ''),
                 'last_scraped_at': now_iso,
             }
-            ops.append(pymongo.UpdateOne({'id': j['id']}, {'': doc}, upsert=True))
+            ops.append(pymongo.UpdateOne({'id': j['id']}, {'$set': doc}, upsert=True))
         if ops:
             _db.jobs.bulk_write(ops)
     except Exception as e:
