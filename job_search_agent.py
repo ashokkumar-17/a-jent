@@ -557,7 +557,7 @@ def run_search_for_user(
         sub = next((u for u in users.values() if (uid and u.get("user_id") == uid) or (email and u.get("email") == email)), user)
 
     is_dry_run = _DRY_RUN if dry_run is None else dry_run
-    if SUBSCRIPTION_REQUIRED:
+    if SUBSCRIPTION_REQUIRED and not is_dry_run:
         expiry_text = sub.get("subscription_expires_at")
         try:
             expiry = datetime.fromisoformat(expiry_text) if expiry_text else None
