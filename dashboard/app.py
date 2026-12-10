@@ -987,21 +987,37 @@ def api_payment_webhook():
         event_data = data.get("data", {})
         if not isinstance(event_data, dict):
             return jsonify({"status": "error", "message": "Invalid payload format"}), 400
-        order = event_data.get("order", {})
-        payment = event_data.get("payment", {})
+        order = event_data.get("order") or {}
+        payment = event_data.get("payment") or {}
+        customer = event_data.get("customer_details") or {}
+        if not all(isinstance(value, dict) for value in (order, payment, customer)):
+            return jsonify({"status": "error", "message": "Invalid payment event"}), 400
         if payment.get("payment_status") == "SUCCESS":
-            order_id   = str(order.get("order_id", ""))
+            order_id = str(order.get("order_id", ""))
             payment_id = str(payment.get("cf_payment_id", order_id))
-            customer   = event_data.get("customer_details", {})
-            customer_email = customer.get("customer_email", "").strip().lower()
-            if customer_email:
-                _activate_subscription(
-                    email=customer_email,
-                    name=customer.get("customer_name", ""),
-                    order_id=order_id,
-                    payment_id=payment_id,
-                    amount=SUBSCRIPTION_AMT,
-                )
+            customer_email = (customer.get("customer_email") or "").strip().lower()
+            account = db.load_users().get(customer_email, {})
+            expected_customer_id = f"a_jent_{account.get('user_id', '')}"
+            try:
+                amount_matches = float(order.get("order_amount", 0)) == float(SUBSCRIPTION_AMT)
+            except (TypeError, ValueError):
+                amount_matches = False
+            if (
+                not account
+                or customer.get("customer_id") != expected_customer_id
+                or not order_id.startswith(f"a_jent_{account.get('user_id', '')}_")
+                or not amount_matches
+                or order.get("order_currency") != "INR"
+            ):
+                return jsonify({"status": "error", "message": "Payment order validation failed"}), 400
+            _activate_subscription(
+                email=customer_email,
+                name=customer.get("customer_name", ""),
+                order_id=order_id,
+                payment_id=payment_id,
+                amount=SUBSCRIPTION_AMT,
+                user_id=account.get("user_id"),
+            )
     except Exception as e:
         import logging
         logging.getLogger("dashboard").warning("[Payment] Webhook processing exception: %s", type(e).__name__)
