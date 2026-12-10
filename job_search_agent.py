@@ -269,12 +269,12 @@ log = logging.getLogger(__name__)
 # -----------------------------------------------------------------------
 # CYCLE STATS
 # -----------------------------------------------------------------------
-def load_cycle_stats() -> list:
-    return db.load_cycle_stats()
+def load_cycle_stats(user_id: str = None) -> list:
+    return db.load_cycle_stats(user_id=user_id)
 
 
-def save_cycle_stats(stats: list):
-    db.save_cycle_stats(stats)
+def save_cycle_stats(stats: list, user_id: str = None):
+    db.save_cycle_stats(stats, user_id=user_id)
 
 
 # -----------------------------------------------------------------------
@@ -503,8 +503,8 @@ def evaluate_jobs_for_user(
         save_seen(user_seen, user_id=uid)
 
     # Save cycle stats
-    stats = load_cycle_stats()
-    stats.append({
+    stats = load_cycle_stats(user_id=uid)
+    stats.append({}
         "timestamp": now_iso,
         "total_fetched": len(all_jobs),
         "unseen": len(unseen),
@@ -513,7 +513,7 @@ def evaluate_jobs_for_user(
         "new_matches": len(ranked),
         "sources": source_counts or {},
     })
-    save_cycle_stats(stats)
+    save_cycle_stats(stats, user_id=uid)
     return ranked
 
 
