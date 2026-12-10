@@ -12,6 +12,9 @@ Verifies:
 8. Authenticated session user identity is strictly enforced (cannot spoof email).
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -243,6 +246,59 @@ class TestPaymentHardening(unittest.TestCase):
         self.assertEqual(res_webhook.status_code, 401)
         self.assertEqual(json.loads(res_webhook.data.decode("utf-8")).get("message"), "Invalid webhook signature")
 
+    def test_valid_cashfree_webhook_signature_activates_matching_paid_order(self):
+        """A valid Cashfree signature and matching paid order activate only its account."""
+        email = "signed_webhook@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        secret = "sandbox-webhook-secret"
+        payload = {
+            "data": {
+                "order": {"order_id": f"a_jent_{user_id}_webhook1", "order_amount": 75, "order_currency": "INR"},
+                "payment": {"payment_status": "SUCCESS", "cf_payment_id": "cfpay_test_1"},
+                "customer_details": {"customer_id": f"a_jent_{user_id}", "customer_email": email, "customer_name": "Test User"},
+            }
+        }
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        timestamp = "1760000000"
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            response = self.client.post(
+                "/api/payment-webhook",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(db.load_users()[email]["subscription_status"], "active")
+
+    def test_cashfree_webhook_rejects_wrong_order_amount(self):
+        """A signed webhook for a different amount cannot activate the subscription."""
+        email = "wrong_amount_webhook@example.com"
+        registered = self._register_and_login(self.client, email)
+        user_id = registered["user"]["user_id"]
+        secret = "sandbox-webhook-secret"
+        payload = {
+            "data": {
+                "order": {"order_id": f"a_jent_{user_id}_wrongamt", "order_amount": 1, "order_currency": "INR"},
+                "payment": {"payment_status": "SUCCESS", "cf_payment_id": "cfpay_wrong"},
+                "customer_details": {"customer_id": f"a_jent_{user_id}", "customer_email": email, "customer_name": "Test User"},
+            }
+        }
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        timestamp = "1760000001"
+        signature = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), timestamp.encode("latin-1") + raw_body, hashlib.sha256).digest()
+        ).decode("ascii")
+        with patch("dashboard.app.CASHFREE_SECRET", secret):
+            response = self.client.post(
+                "/api/payment-webhook",
+                data=raw_body,
+                headers={"Content-Type": "application/json", "x-webhook-signature": signature, "x-webhook-timestamp": timestamp},
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(db.load_users()[email]["subscription_status"], "trial")
     def test_unauthenticated_payment_requests_rejected(self):
         """Unauthenticated clients cannot access or trigger payment endpoints."""
         token = self._get_csrf_token(self.client)
