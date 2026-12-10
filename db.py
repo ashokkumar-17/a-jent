@@ -107,7 +107,7 @@ def _setup_indexes():
         _db.jobs.create_index('id', unique=True)
         _db.seen_jobs.create_index([('user_id', 1), ('job_id', 1)], unique=True)
         _db.applied_jobs.create_index([('user_id', 1), ('job_id', 1)], unique=True)
-        _db.cycle_stats.create_index('timestamp')
+        _db.cycle_stats.create_index([('user_id', 1), ('timestamp', 1)], unique=True)
         _db.user_profiles.create_index('user_id', unique=True)
         _db.users.create_index('user_id', unique=True, sparse=True)
         _db.payment_orders.create_index('order_id', unique=True)
@@ -336,13 +336,14 @@ def record_application(job: dict, status: str = 'submitted', note: str = '',
 def stage_label(status: str) -> str:
     return {'skipped': 'skipped', 'failed': 'error'}.get(status, status)
 
-def load_cycle_stats() -> list:
+def load_cycle_stats(user_id: str = None) -> list:
+    uid = user_id or DEFAULT_USER_ID
     if _is_production() and not is_mongodb_connected():
         raise RuntimeError("MongoDB is unavailable; refusing production cycle-stat read.")
     if is_mongodb_connected():
         try:
             stats = []
-            for doc in _db.cycle_stats.find({}, {'_id': 0}).sort('timestamp', 1):
+            for doc in _db.cycle_stats.find({'user_id': uid}, {'_id': 0}).sort('timestamp', 1):
                 stats.append(doc)
             if stats:
                 return stats
@@ -351,22 +352,25 @@ def load_cycle_stats() -> list:
             log.warning(f'[DB] MongoDB load_cycle_stats failed: {type(e).__name__}')
     if _is_production():
         raise RuntimeError("MongoDB is unavailable; refusing local cycle-stat files in production.")
-    if CYCLE_STATS_FILE.exists():
+    scoped_file = _user_scoped_json_path(CYCLE_STATS_FILE, uid)
+    if scoped_file.exists():
         try:
-            with open(CYCLE_STATS_FILE, 'r', encoding='utf-8') as f:
+            with open(scoped_file, 'r', encoding='utf-8') as f:
                 return json.load(f)
         except Exception:
             return []
     return []
 
-def save_cycle_stats(stats: list):
+def save_cycle_stats(stats: list, user_id: str = None):
+    uid = user_id or DEFAULT_USER_ID
     if _is_production() and not is_mongodb_connected():
         raise RuntimeError("MongoDB is unavailable; refusing production cycle-stat write.")
     if is_mongodb_connected():
         try:
             if stats:
                 latest = stats[-1]
-                _db.cycle_stats.update_one({'timestamp': latest.get('timestamp')}, {'$set': latest}, upsert=True)
+                document = {**latest, 'user_id': uid}
+                _db.cycle_stats.update_one({'user_id': uid, 'timestamp': latest.get('timestamp')}, {'$set': document}, upsert=True)
             if _is_production():
                 return
         except Exception as e:
@@ -374,7 +378,8 @@ def save_cycle_stats(stats: list):
             log.warning(f'[DB] MongoDB save_cycle_stats error: {type(e).__name__}')
     LOG_DIR.mkdir(exist_ok=True)
     try:
-        with open(CYCLE_STATS_FILE, 'w', encoding='utf-8') as f:
+        scoped_file = _user_scoped_json_path(CYCLE_STATS_FILE, uid)
+        with open(scoped_file, 'w', encoding='utf-8') as f:
             json.dump(stats[-200:], f, indent=2)
     except Exception as e:
         log.warning(f'[DB] Save cycle_stats.json error: {e}')
