@@ -69,6 +69,35 @@ def _fail_closed_on_db_error(operation: str, error: Exception) -> None:
         raise RuntimeError(f"MongoDB {operation} failed; refusing local JSON fallback.") from error
 
 
+def claim_payment_order(order_id: str, email: str, payment_id: str, amount: float, plan: str) -> bool:
+    """Atomically claim a Cashfree order ID in MongoDB; False means it was already processed."""
+    if not order_id:
+        return False
+    if not is_mongodb_connected():
+        if _is_production():
+            raise RuntimeError("MongoDB is unavailable; cannot deduplicate payment orders.")
+        return True
+    try:
+        _db.payment_orders.insert_one({
+            "order_id": order_id,
+            "email": (email or "").strip().lower(),
+            "payment_id": payment_id or "",
+            "amount": amount,
+            "plan": plan,
+            "claimed_at": datetime.now(timezone.utc).isoformat(),
+        })
+        return True
+    except Exception as e:
+        try:
+            from pymongo.errors import DuplicateKeyError
+            if isinstance(e, DuplicateKeyError):
+                return False
+        except ImportError:
+            pass
+        _fail_closed_on_db_error("payment order claim", e)
+        raise
+
+
 def _setup_indexes():
     if not _connected or _db is None:
         return
@@ -79,6 +108,7 @@ def _setup_indexes():
         _db.cycle_stats.create_index('timestamp')
         _db.user_profiles.create_index('user_id', unique=True)
         _db.users.create_index('user_id', unique=True, sparse=True)
+        _db.payment_orders.create_index('order_id', unique=True)
     except Exception as e:
         _fail_closed_on_db_error("index setup", e)
         log.warning(f'[DB] Error creating index: {type(e).__name__}')
