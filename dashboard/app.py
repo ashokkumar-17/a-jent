@@ -938,6 +938,15 @@ def api_verify_payment():
         status = order_data.get("order_status", "")
 
         if status == "PAID":
+            order_customer = order_data.get("customer_details") or {}
+            amount_matches = float(order_data.get("order_amount", 0)) == float(SUBSCRIPTION_AMT)
+            if (
+                order_customer.get("customer_email", "").strip().lower() != customer_email
+                or order_customer.get("customer_id") != f"a_jent_{user_id}"
+                or order_data.get("order_currency") != "INR"
+                or not amount_matches
+            ):
+                return jsonify({"error": "Payment order does not match this account or subscription amount."}), 400
             payments = order_data.get("order_payment_details", {})
             payment_id = str(payments.get("payment_id", order_id))
             _activate_subscription(
