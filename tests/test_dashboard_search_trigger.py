@@ -14,6 +14,7 @@ Covers:
 import sys
 import json
 import unittest
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch, MagicMock
 from pathlib import Path
 
@@ -79,7 +80,8 @@ class TestDashboardSearchTrigger(unittest.TestCase):
         self.user["subscription_expires_at"] = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
         db.save_user(self.user)
         self._login()
-        response = self.client.post("/api/start-search")
+        with patch("dashboard.app.SUBSCRIPTION_REQ", True):
+            response = self.client.post("/api/start-search")
         self.assertEqual(response.status_code, 402)
         self.assertEqual(response.get_json().get("status"), "subscription_required")
 
@@ -177,7 +179,7 @@ class TestDashboardSearchTrigger(unittest.TestCase):
             "resume_text": "Junior Python developer experienced in Django, Flask, PostgreSQL.",
             "resumes": [],
             "subscription_status": "trial",
-            "subscription_expires_at": (job_search_agent.datetime.now(job_search_agent.timezone.utc) + job_search_agent.timedelta(days=7)).isoformat(),
+            "subscription_expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
         }
 
         # Dry run search with mock pre-fetched jobs
