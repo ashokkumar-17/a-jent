@@ -1465,7 +1465,8 @@ def api_applied_jobs():
             "submitted": submitted,
         })
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        app.logger.warning("[AppliedJobs] Failed to load application history: %s", type(e).__name__)
+        return jsonify({"error": "Unable to load application history."}), 500
 
 
 # ── Manual Job Search Trigger & Concurrency Control ──────────────────────────
