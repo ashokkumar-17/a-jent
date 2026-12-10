@@ -14,6 +14,7 @@ import sys
 import os
 import hmac
 import hashlib
+import base64
 import uuid
 import calendar
 import time
@@ -914,21 +915,43 @@ def api_verify_payment():
         return jsonify({"error": "Payment verification failed. Please try again later."}), 502
 
 
+def _verify_cashfree_webhook_signature(raw_body: bytes, signature: str, timestamp: str, secret: str) -> bool:
+    """Verify Cashfree HMAC-SHA256 over timestamp + raw request body."""
+    if not raw_body or not signature or not timestamp or not secret:
+        return False
+    try:
+        signed_payload = timestamp.encode("latin-1") + raw_body
+        expected = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).digest()
+        ).decode("ascii")
+        return hmac.compare_digest(expected, signature)
+    except (UnicodeEncodeError, ValueError, TypeError):
+        return False
+
 @app.route("/api/payment-webhook", methods=["POST"])
 @csrf.exempt
 def api_payment_webhook():
     """Cashfree server-to-server payment notification. Handles payloads safely."""
+    raw_body = request.get_data(cache=True)
+    signature = request.headers.get("x-webhook-signature", "")
+    timestamp = request.headers.get("x-webhook-timestamp", "")
+    if not _verify_cashfree_webhook_signature(raw_body, signature, timestamp, CASHFREE_SECRET):
+        return jsonify({"status": "error", "message": "Invalid webhook signature"}), 401
+
     try:
-        data = request.get_json(silent=True) or {}
+        data = json.loads(raw_body.decode("utf-8"))
         if not isinstance(data, dict):
             return jsonify({"status": "error", "message": "Invalid payload format"}), 400
 
-        order = data.get("data", {}).get("order", {})
-        payment = data.get("data", {}).get("payment", {})
+        event_data = data.get("data", {})
+        if not isinstance(event_data, dict):
+            return jsonify({"status": "error", "message": "Invalid payload format"}), 400
+        order = event_data.get("order", {})
+        payment = event_data.get("payment", {})
         if payment.get("payment_status") == "SUCCESS":
             order_id   = str(order.get("order_id", ""))
             payment_id = str(payment.get("cf_payment_id", order_id))
-            customer   = data.get("data", {}).get("customer_details", {})
+            customer   = event_data.get("customer_details", {})
             customer_email = customer.get("customer_email", "").strip().lower()
             if customer_email:
                 _activate_subscription(
